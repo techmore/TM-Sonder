@@ -101,6 +101,7 @@ func TestGzipAndPprofGuard(t *testing.T) {
 
 	// pprof is loopback-only: forged loopback peer reaches the profile index.
 	req3 := httptest.NewRequest("GET", "/debug/pprof/", nil)
+	req3.Host = "127.0.0.1:8798"
 	req3.RemoteAddr = "127.0.0.1:5555"
 	rec3 := httptest.NewRecorder()
 	f.s.Handler().ServeHTTP(rec3, req3)

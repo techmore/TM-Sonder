@@ -38,7 +38,7 @@ func (s *Server) requireSubtitleOwner(w http.ResponseWriter, r *http.Request) bo
 // with HTML (a sign-in redirect or an explanation) instead of the JSON error
 // that API routes send.
 func (s *Server) isRuntimeOwner(r *http.Request) bool {
-	if r.Header.Get("X-Forwarded-Host") == "" && isLoopback(peerHost(r)) && hostIsLoopback(r.Host) {
+	if r.Header.Get("X-Forwarded-Host") == "" && isLocalRequest(r) {
 		return true
 	}
 	username, ok := s.sessionUsername(r)

@@ -138,7 +138,7 @@ func listMounts() []string {
 }
 
 func (s *Server) handleSettingsGet(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.settingsPayload(isLoopback(peerHost(r))))
+	writeJSON(w, http.StatusOK, s.settingsPayload(s.isOwnerRequest(r)))
 }
 
 type settingsUpdate struct {
@@ -322,7 +322,7 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
-	writeJSON(w, http.StatusOK, s.settingsPayload(isLoopback(peerHost(r))))
+	writeJSON(w, http.StatusOK, s.settingsPayload(s.isOwnerRequest(r)))
 }
 
 type browseEntry struct {

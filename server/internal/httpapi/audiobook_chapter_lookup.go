@@ -85,7 +85,7 @@ func validChapterLookup(request chapterLookupRequest) (chapterLookupRequest, err
 // chapterEditorAllowed scopes shared library edits to the owner, pairing-token
 // administrator, or the same guarded loopback access used by the server.
 func (s *Server) chapterEditorAllowed(r *http.Request) bool {
-	if isLoopback(peerHost(r)) && hostIsLoopback(r.Host) {
+	if isLocalRequest(r) {
 		return true
 	}
 	if s.cfg().PairingToken != "" && s.tokenMatches(r) {

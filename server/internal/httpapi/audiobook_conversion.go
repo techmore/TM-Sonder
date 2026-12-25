@@ -32,7 +32,7 @@ func (s *Server) handleAudiobookConversionStart(w http.ResponseWriter, r *http.R
 	if name, ok := s.sessionUsername(r); ok && s.accounts != nil {
 		owner = name == s.accounts.Username()
 	}
-	if !owner && !s.tokenMatches(r) && !(isLoopback(peerHost(r)) && hostIsLoopback(r.Host)) {
+	if !owner && !s.tokenMatches(r) && !isLocalRequest(r) {
 		writeError(w, http.StatusForbidden, "Only the server owner can create conversions")
 		return
 	}
