@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"tm-sonder/server/internal/api"
@@ -233,7 +234,7 @@ func (s *Server) libraryPayloadForUser(username string, acceptsGzip bool, ifNone
 	scanning := s.scanner != nil && s.scanner.State().Scanning
 	if cache.json == nil || (!scanning && (cache.storeGeneration != storeGen || cache.activityGeneration != activityGen)) {
 		userHash := sha256.Sum256([]byte(username))
-		etag := `"` + hex.EncodeToString(userHash[:8]) + `-` + strconv.FormatInt(storeGen, 16) + `-` + strconv.FormatUint(activityGen, 16) + `"`
+		etag := `"` + hex.EncodeToString(userHash[:8]) + `-` + strconv.FormatInt(storeGen, 16) + `-` + strconv.FormatUint(activityGen, 16) + s.settingsTag() + `"`
 		if etagMatches(ifNoneMatch, etag) {
 			return nil, false, etag
 		}
@@ -324,6 +325,9 @@ func (s *Server) WarmLibraryCache() {
 
 func (s *Server) rebuildLibraryPayload(gen int64) {
 	etag := s.store.ETag()
+	if tag := s.settingsTag(); tag != "" {
+		etag = strings.TrimSuffix(etag, `"`) + tag + `"`
+	}
 	resp := api.LibraryResponse{
 		Items:            s.wireItems(),
 		Progress:         s.store.Progress(),
@@ -340,6 +344,16 @@ func (s *Server) rebuildLibraryPayload(gen int64) {
 	s.libJSONGzip = gzipBytes(s.libJSON)
 	s.libGen = gen
 	s.libETag = etag
+}
+
+// settingsTag distinguishes library ETags across settings changes: the theme
+// and server settings are part of the body but not of the store generation.
+func (s *Server) settingsTag() string {
+	version := atomic.LoadInt64(&s.settingsVersion)
+	if version == 0 {
+		return ""
+	}
+	return "-s" + strconv.FormatInt(version, 16)
 }
 
 func gzipBytes(b []byte) []byte {

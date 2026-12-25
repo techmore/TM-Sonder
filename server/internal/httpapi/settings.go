@@ -312,6 +312,8 @@ func (s *Server) handleSettingsPut(w http.ResponseWriter, r *http.Request) {
 	s.libMu.Lock()
 	s.libJSON = nil
 	s.libJSONGzip = nil
+	s.libUsers = nil
+	s.libGrouped = nil
 	s.libMu.Unlock()
 
 	if rescanNeeded {

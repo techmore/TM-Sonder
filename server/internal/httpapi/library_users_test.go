@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -147,5 +149,42 @@ func TestAccountLibraryReusesCatalogSafely(t *testing.T) {
 	f.addItem(t, "second", "Second")
 	if status, _, items = load("owner", after); status != http.StatusOK || len(items) != 2 {
 		t.Fatalf("after catalog change: status %d, %d items", status, len(items))
+	}
+}
+
+func TestSettingsChangeRefreshesTheLibrary(t *testing.T) {
+	f := newFixture(t, nil)
+	f.s.configPath = filepath.Join(t.TempDir(), "config.json")
+	if err := f.s.accounts.Setup("owner", "a-long-test-password"); err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := f.s.accounts.CreateSession("owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, signIn := range map[string]bool{"signed in": true, "shared": false} {
+		t.Run(name, func(t *testing.T) {
+			do := func(method, path, body, etag string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(method, path, strings.NewReader(body))
+				req.RemoteAddr, req.Host = "127.0.0.1:1234", "127.0.0.1:8797"
+				req.Header.Set("If-None-Match", etag)
+				if signIn {
+					req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: token})
+				}
+				rec := httptest.NewRecorder()
+				f.s.Handler().ServeHTTP(rec, req)
+				return rec
+			}
+			etag := do(http.MethodGet, "/api/library", "", "").Header().Get("ETag")
+			if rec := do(http.MethodGet, "/api/library", "", etag); rec.Code != http.StatusNotModified {
+				t.Fatalf("unchanged library = %d, want 304", rec.Code)
+			}
+			if rec := do(http.MethodPatch, "/api/settings", `{"moviesLayout":"list"}`, ""); rec.Code != http.StatusOK {
+				t.Fatalf("settings = %d %s", rec.Code, rec.Body)
+			}
+			if rec := do(http.MethodGet, "/api/library", "", etag); rec.Code != http.StatusOK {
+				t.Fatalf("library after a settings change = %d, want 200", rec.Code)
+			}
+		})
 	}
 }
