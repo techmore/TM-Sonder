@@ -130,6 +130,16 @@ test('dedicated PiP button enters and returns without restarting video', async (
   assert.equal(p.button.hidden, true);
 });
 
+test('each genre label is classified once however many titles carry it', () => {
+  const c = catalog(Array.from({ length: 50 }, (_, n) =>
+    movie(`m${n}`, 1950 + n, { genres: ['Physics', n % 2 ? 'Judith Butler' : 'physics'] })));
+  c('var tried = 0; { const science = GENRE_CATEGORIES.find(g => g.key === "science"); ' +
+    'science.patterns.unshift({ test() { tried++; return false; } }); } 0');
+  assert.deepEqual(c('[...genreCategoryCounts()].sort()'), [['people', 25], ['science', 50]]);
+  assert.equal(c('tried'), 2);
+  assert.equal(c('genreCategoryFor("PHYSICS")'), 'science');
+});
+
 test('Safari enters native PiP directly from fullscreen during the tap', () => {
   const p = presentationClient('webkit');
   p.controller.start('video');
