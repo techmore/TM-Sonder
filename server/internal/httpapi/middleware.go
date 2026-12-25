@@ -2,49 +2,132 @@ package httpapi
 
 import (
 	"compress/gzip"
+	"io"
 	"net/http"
 	"net/http/pprof"
 	"strings"
 	"sync"
 )
 
-// gzipWriter wraps a ResponseWriter, compressing writes. Content-Encoding is
-// set lazily on first Write so bodiless responses (304) stay unadvertised.
+// gzipMinBytes is the smallest body worth compressing. Below it the saving is
+// lost in the packet that has to be sent anyway, while a compressor costs
+// about 800 KB to set up whenever the pool is empty.
+const gzipMinBytes = 1024
+
+// gzipWriter wraps a ResponseWriter, compressing text bodies of at least
+// gzipMinBytes. The header is held back until the first gzipMinBytes, a Flush,
+// or Close settles which encoding is used. Bodiless responses and media (whose
+// bytes are already compressed, and whose ranges and length refer to the
+// original file) pass straight through.
 type gzipWriter struct {
 	http.ResponseWriter
-	gz   *gzip.Writer
-	once sync.Once
-}
-
-func (g *gzipWriter) prepare() {
-	g.once.Do(func() {
-		g.Header().Set("Content-Encoding", "gzip")
-		g.Header().Del("Content-Length")
-	})
+	gz     *gzip.Writer // non-nil once compressing
+	plain  bool         // header sent, body passes through unchanged
+	status int          // held-back status, 0 before WriteHeader
+	buf    []byte       // held-back body
 }
 
 func (g *gzipWriter) WriteHeader(code int) {
-	switch {
-	case code == http.StatusNoContent || code == http.StatusNotModified:
-		// Bodiless: pass through uncompressed.
-	default:
-		g.prepare()
+	if g.gz != nil || g.plain {
+		g.ResponseWriter.WriteHeader(code)
+		return
 	}
-	g.ResponseWriter.WriteHeader(code)
+	if g.status != 0 {
+		return
+	}
+	g.status = code
+	if code == http.StatusNoContent || code == http.StatusNotModified ||
+		code == http.StatusPartialContent || !compressibleType(g.Header().Get("Content-Type")) {
+		g.startPlain()
+	}
 }
 
 func (g *gzipWriter) Write(p []byte) (int, error) {
-	g.prepare()
+	if g.status == 0 {
+		g.WriteHeader(http.StatusOK)
+	}
+	switch {
+	case g.plain:
+		return g.ResponseWriter.Write(p)
+	case g.gz != nil:
+		return g.gz.Write(p)
+	case len(g.buf)+len(p) < gzipMinBytes:
+		g.buf = append(g.buf, p...)
+		return len(p), nil
+	}
+	if err := g.startGzip(); err != nil {
+		return 0, err
+	}
 	return g.gz.Write(p)
 }
 
-// Flush propagates to the underlying writer (used by streaming paths that
-// bypass gzip anyway) and the compressor.
+// ReadFrom lets file downloads that pass through keep using sendfile.
+func (g *gzipWriter) ReadFrom(r io.Reader) (int64, error) {
+	if g.status == 0 {
+		g.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := g.ResponseWriter.(io.ReaderFrom); ok && g.plain {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(struct{ io.Writer }{g}, r)
+}
+
+// Flush sends what is held back, then propagates to the compressor and the
+// underlying writer.
 func (g *gzipWriter) Flush() {
-	_ = g.gz.Flush()
+	if g.status == 0 {
+		g.WriteHeader(http.StatusOK)
+	}
+	if !g.plain {
+		if g.gz == nil {
+			_ = g.startGzip()
+		}
+		_ = g.gz.Flush()
+	}
 	if f, ok := g.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+func (g *gzipWriter) startPlain() {
+	g.plain = true
+	g.ResponseWriter.WriteHeader(g.status)
+}
+
+func (g *gzipWriter) startGzip() error {
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Del("Content-Length")
+	g.ResponseWriter.WriteHeader(g.status)
+	g.gz = gzPool.Get().(*gzip.Writer)
+	g.gz.Reset(g.ResponseWriter)
+	_, err := g.gz.Write(g.buf)
+	g.buf = nil
+	return err
+}
+
+// Close finishes the response. A body that stayed small is sent as it is.
+func (g *gzipWriter) Close() {
+	if g.gz != nil {
+		_ = g.gz.Close()
+		gzPool.Put(g.gz)
+		return
+	}
+	if g.status != 0 && !g.plain {
+		g.startPlain()
+		_, _ = g.ResponseWriter.Write(g.buf)
+	}
+}
+
+// compressibleType reports whether a response of this type is worth
+// compressing. Handlers that set no type are assumed to send text.
+func compressibleType(contentType string) bool {
+	base, _, _ := strings.Cut(contentType, ";")
+	base = strings.ToLower(strings.TrimSpace(base))
+	switch base {
+	case "", "application/json", "application/javascript", "application/xml", "image/svg+xml":
+		return true
+	}
+	return strings.HasPrefix(base, "text/")
 }
 
 var gzPool = sync.Pool{
@@ -52,14 +135,7 @@ var gzPool = sync.Pool{
 }
 
 func newGzipWriter(w http.ResponseWriter) *gzipWriter {
-	gz := gzPool.Get().(*gzip.Writer)
-	gz.Reset(w)
-	return &gzipWriter{ResponseWriter: w, gz: gz}
-}
-
-func (g *gzipWriter) Close() {
-	_ = g.gz.Close()
-	gzPool.Put(g.gz)
+	return &gzipWriter{ResponseWriter: w}
 }
 
 // withLocalPprof mounts net/http/pprof only for loopback peers. It is

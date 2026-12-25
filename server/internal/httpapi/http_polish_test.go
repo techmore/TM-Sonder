@@ -59,9 +59,10 @@ func TestEtagMatches(t *testing.T) {
 
 func TestGzipQZeroDisablesCompression(t *testing.T) {
 	f := newFixture(t, nil)
+	// Discovery is large enough to be compressed; small answers never are.
 	get := func(ae string) *http.Response {
 		t.Helper()
-		req, _ := http.NewRequest("GET", f.ts.URL+"/api/health", nil)
+		req, _ := http.NewRequest("GET", f.ts.URL+"/api/discovery", nil)
 		req.Header.Set("Accept-Encoding", ae)
 		resp, err := f.ts.Client().Do(req)
 		if err != nil {
