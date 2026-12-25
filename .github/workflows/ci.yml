@@ -75,6 +75,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: "1.26"
+          # The module is not at the repository root; without this the cache is
+          # never restored.
+          cache-dependency-path: server/go.mod
       - name: Format check
         run: |
           unformatted=$(gofmt -l .)
