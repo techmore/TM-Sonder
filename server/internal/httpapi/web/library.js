@@ -2628,8 +2628,19 @@
     const NOT_A_PERSON = /\b(life|times?|reviewed|bestseller|criticism|interpretation|determinism|society|social|politic|philosoph|science|literature|theory|studies|study|analysis|relations|aspects|conditions|development|management|design|construction|planning|policy|change|control|behaviou?r|health|nutrition|education|schools?|staff|picks|library|data|computers?|finance|business|markets?|investment|law|ethic|state|states|future|people|persons?|women|men|children|workers|prisoners|editors|authors?|readers|immigrants|americans|journalists?|scientists?|patients?|celebrit|intellectuals?|motion|pictures?|war|history|culture|religion|art|music|econom|psychology|technolog|systems?|models?|methods?|research|media|press|books?|publishing|language|writing|practices?|services?|industry|government|power|gender|race|class|rights|movements?|groups?|natural|human|world|public|private|modern)\b/i;
 
     // Which super-category a genre value belongs to.
+    // The answer depends only on the label, and the same few hundred labels
+    // repeat across the whole catalog, so each one is judged once.
+    const genreCategoryByLabel = new Map();
     function genreCategoryFor(label) {
       const value = String(label).toLowerCase();
+      let category = genreCategoryByLabel.get(value);
+      if (!category) {
+        category = classifyGenre(value);
+        genreCategoryByLabel.set(value, category);
+      }
+      return category;
+    }
+    function classifyGenre(value) {
       const override = GENRE_OVERRIDES.get(value);
       if (override) return override;
       if (/fictitious character/.test(value)) return "people";
@@ -3032,6 +3043,18 @@
       return terms.every(term => text.includes(term));
     }
 
+    // Normalizing every summary on each search made typing lag in large
+    // libraries, so each item keeps its searchable text until a field changes.
+    const itemSearchTexts = new WeakMap();
+    function itemSearchText(i) {
+      const fields = [i.title, i.subtitle, i.showTitle, i.summary, i.author, i.narrator, i.series];
+      const cached = itemSearchTexts.get(i);
+      if (cached && cached.fields.every((value, index) => value === fields[index])) return cached.text;
+      const text = fields.filter(Boolean).map(normalizedLibrarySearch).join(" ");
+      itemSearchTexts.set(i, { fields, text });
+      return text;
+    }
+
     function visibleItems() {
       const term = $("#q").value.trim().toLowerCase();
       const watchSel = $("#watched").value;
@@ -3050,8 +3073,11 @@
       }
       if (selectedFacetValues.size) list = list.filter(i => facetValues(i, activeFacet).some(v => selectedFacetValues.has(String(v).toLowerCase())));
       if (term) {
-        list = list.filter(i => matchesLibrarySearch(term,
-          [i.title, i.subtitle, i.showTitle, i.summary, i.author, i.narrator, i.series]));
+        const words = normalizedLibrarySearch(term).split(/\s+/).filter(Boolean);
+        list = list.filter(i => {
+          const text = itemSearchText(i);
+          return words.every(word => text.includes(word));
+        });
       }
       switch ($("#sort").value) {
         case "year":     list.sort((a,b)=>(b.year||0)-(a.year||0)||a.title.localeCompare(b.title)); break;

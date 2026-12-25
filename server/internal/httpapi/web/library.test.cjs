@@ -130,6 +130,16 @@ test('dedicated PiP button enters and returns without restarting video', async (
   assert.equal(p.button.hidden, true);
 });
 
+test('each genre label is classified once however many titles carry it', () => {
+  const c = catalog(Array.from({ length: 50 }, (_, n) =>
+    movie(`m${n}`, 1950 + n, { genres: ['Physics', n % 2 ? 'Judith Butler' : 'physics'] })));
+  c('var tried = 0; { const science = GENRE_CATEGORIES.find(g => g.key === "science"); ' +
+    'science.patterns.unshift({ test() { tried++; return false; } }); } 0');
+  assert.deepEqual(c('[...genreCategoryCounts()].sort()'), [['people', 25], ['science', 50]]);
+  assert.equal(c('tried'), 2);
+  assert.equal(c('genreCategoryFor("PHYSICS")'), 'science');
+});
+
 test('Safari enters native PiP directly from fullscreen during the tap', () => {
   const p = presentationClient('webkit');
   p.controller.start('video');
@@ -1630,4 +1640,20 @@ test('the desktop player bar offers the sleep timer', () => {
   assert.doesNotMatch(libraryCSS, /^\.np-tools #npSleep, \.np-tools #npDetails \{ display:none; \}/m);
   assert.match(libraryCSS, /^\.np-tools #npSleep \{ display:inline-flex;/m);
   assert.match(libraryCSS, /^\.np-sleep-overlay \{ position:absolute;/m);
+});
+
+test('repeat searches reuse each item\'s searchable text and notice edited fields', () => {
+  const c = catalog([
+    movie('a', 1999, { title: 'Café Society', summary: 'A quiet letter' }),
+    movie('b', 2001, { title: 'The Second Winter', summary: 'Snow' }),
+  ]);
+  const search = q => { c.context.fields.q = q; return c('visibleItems().map(i => i.id)'); };
+  assert.deepEqual(search('cafe quiet'), ['a']);
+  c('var foldCalls = 0; { const fold = foldDiacritics; foldDiacritics = s => { foldCalls++; return fold(s); }; } 0');
+  assert.deepEqual(search('2nd'), ['b']);
+  // Only the query itself is normalized; before, every field of every item was.
+  assert.equal(c('foldCalls'), 1);
+  c('items[1].title = "Harbor"; 0');
+  assert.deepEqual(search('harbor'), ['b']);
+  assert.deepEqual(search('2nd'), []);
 });
