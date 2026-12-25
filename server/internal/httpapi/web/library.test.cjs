@@ -1172,6 +1172,19 @@ test('an authoritative refresh replaces a stale tab position but keeps unsaved w
   assert.equal(get('progressByID.get("emma").seconds'), 500);
 });
 
+test('a progress refresh asks for saved positions, not the whole library', async () => {
+  const get = catalog([{ id: 'dune', title: 'Dune', kind: 'audiobook', format: 'm4b', durationSeconds: 600 }]);
+  const requested = [];
+  get.context.fetch = url => {
+    requested.push(String(url));
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({
+      progress: [{ itemID: 'dune', seconds: 240, duration: 600, updatedAt: '2026-11-16T17:50:00Z' }] }) });
+  };
+  assert.equal(await get.async('refreshProgressFromServer(true)'), true);
+  assert.deepEqual(requested, ['/api/progress']);
+  assert.equal(get('progressByID.get("dune").seconds'), 240);
+});
+
 test('a settled checkpoint clears its pending entry even when the clock was clamped', () => {
   const get = catalog([{ id: 'dune', title: 'Dune', kind: 'audiobook', format: 'm4b', durationSeconds: 600 }]);
   get(`(savePendingProgress({ itemID: 'dune', seconds: 300, duration: 600, updatedAt: '2099-01-01T00:00:00Z' }), pendingProgress().length)`);
