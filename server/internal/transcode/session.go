@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"runtime"
@@ -84,8 +85,6 @@ type Session struct {
 	posSeconds float64   // media position at spawn
 
 	cancel context.CancelFunc
-	cmd    *exec.Cmd
-	stdout io.ReadCloser
 
 	mu      sync.Mutex
 	readers map[*reader]struct{}
@@ -422,27 +421,11 @@ func (m *Manager) spawn(reqCtx context.Context, req Request) (*Session, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-	args := buildArgs(req, m.cfg)
-	cmd := exec.CommandContext(ctx, m.cfg.FFmpegPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		// Setpgid makes the child its own group leader; kill the whole group
-		// so ffmpeg cannot orphan helpers.
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		return syscall.ECANCELED
-	}
-	cmd.WaitDelay = KillGrace
-
-	stdout, err := cmd.StdoutPipe()
+	cmd, stdout, err := startEncoder(ctx, req, m.cfg)
 	if err != nil {
 		cancel()
 		<-m.sem
-		return nil, fmt.Errorf("transcode: stdout pipe: %w", err)
-	}
-	if err := cmd.Start(); err != nil {
-		cancel()
-		<-m.sem
-		return nil, fmt.Errorf("transcode: start ffmpeg: %w", err)
+		return nil, err
 	}
 
 	s := &Session{
@@ -450,8 +433,6 @@ func (m *Manager) spawn(reqCtx context.Context, req Request) (*Session, error) {
 		start:      time.Now(),
 		posSeconds: req.StartSeconds,
 		cancel:     cancel,
-		cmd:        cmd,
-		stdout:     stdout,
 		readers:    make(map[*reader]struct{}),
 		done:       make(chan struct{}),
 		ready:      make(chan struct{}),
@@ -476,9 +457,11 @@ func (m *Manager) spawn(reqCtx context.Context, req Request) (*Session, error) {
 			return
 		}
 		buf := make([]byte, chunkSize)
+		produced := false
 		for {
 			n, err := stdout.Read(buf)
 			if n > 0 {
+				produced = true
 				s.mu.Lock()
 				rs := make([]*reader, 0, len(s.readers))
 				for r := range s.readers {
@@ -496,7 +479,21 @@ func (m *Manager) spawn(reqCtx context.Context, req Request) (*Session, error) {
 				}
 			}
 			if err != nil {
-				return
+				if produced || ctx.Err() != nil || req.Mode != ModeEncode || m.cfg.HWAccel == "none" {
+					return
+				}
+				// The hardware encoder gave up before writing anything: no
+				// device, or a source it cannot handle. The viewer has not
+				// received a byte yet, so software can take over.
+				log.Printf("transcode: %s encoder failed (%v); using software", m.cfg.HWAccel, cmd.Wait())
+				software := m.cfg
+				software.HWAccel = "none"
+				next, out, err := startEncoder(ctx, req, software)
+				if err != nil {
+					log.Print(err)
+					return
+				}
+				cmd, stdout, produced = next, out, true
 			}
 		}
 	}()
@@ -505,6 +502,28 @@ func (m *Manager) spawn(reqCtx context.Context, req Request) (*Session, error) {
 	m.sessions[req.key()] = s
 	m.mu.Unlock()
 	return s, nil
+}
+
+// startEncoder launches ffmpeg for req with its output on the returned pipe.
+func startEncoder(ctx context.Context, req Request, cfg Config) (*exec.Cmd, io.ReadCloser, error) {
+	cmd := exec.CommandContext(ctx, cfg.FFmpegPath, buildArgs(req, cfg)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		// Setpgid makes the child its own group leader; kill the whole group
+		// so ffmpeg cannot orphan helpers.
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		return syscall.ECANCELED
+	}
+	cmd.WaitDelay = KillGrace
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, fmt.Errorf("transcode: stdout pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, fmt.Errorf("transcode: start ffmpeg: %w", err)
+	}
+	return cmd, stdout, nil
 }
 
 // buildArgs assembles the ffmpeg command line: fragmented MP4 to stdout,
@@ -516,13 +535,27 @@ func buildArgs(req Request, cfg Config) []string {
 	if req.AudioTrackN > 0 {
 		audioMap = fmt.Sprintf("0:a:%d?", req.AudioTrackN)
 	}
-	args := []string{
-		"-hide_banner", "-loglevel", "error",
+	if req.BurnSubtitleN >= 0 && (cfg.HWAccel == "vaapi" || cfg.HWAccel == "qsv") {
+		// Subtitles are drawn on software frames.
+		cfg.HWAccel = "none"
+	}
+	args := []string{"-hide_banner", "-loglevel", "error"}
+	if req.Mode == ModeEncode {
+		// Decoder options belong to the input, so they must precede "-i".
+		switch cfg.HWAccel {
+		case "vaapi":
+			args = append(args, "-init_hw_device", "vaapi=gpu", "-filter_hw_device", "gpu",
+				"-hwaccel", "vaapi", "-hwaccel_device", "gpu", "-hwaccel_output_format", "vaapi")
+		case "qsv":
+			args = append(args, "-hwaccel", "qsv")
+		}
+	}
+	args = append(args,
 		"-ss", strconv.FormatFloat(req.StartSeconds, 'f', 3, 64),
 		"-i", req.Path,
 		"-map", "0:v:0",
 		"-map", audioMap,
-	}
+	)
 
 	switch {
 	case req.Mode == ModeRemux:
@@ -538,14 +571,14 @@ func buildArgs(req Request, cfg Config) []string {
 		extra := []string{"-c:a", "aac", "-b:a", "192k"}
 		args = append(args, extra...)
 	case req.Mode == ModeEncode && cfg.HWAccel == "vaapi":
+		// Frames arrive on the GPU, or in memory when the GPU cannot decode the
+		// source. Either way the H.264 encoder needs them there as 8-bit nv12.
 		args = append(args,
-			"-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi",
-			"-vf", "format=nv12,hwupload",
+			"-vf", "format=nv12|p010|vaapi,hwupload,scale_vaapi=format=nv12",
 			"-c:v", "h264_vaapi", "-b:v", "4M")
 		args = append(args, "-c:a", "aac", "-b:a", "192k")
 	case req.Mode == ModeEncode && cfg.HWAccel == "qsv":
 		args = append(args,
-			"-hwaccel", "qsv",
 			"-c:v", "h264_qsv", "-global_quality", "23")
 		args = append(args, "-c:a", "aac", "-b:a", "192k")
 	default: // software encode
@@ -558,8 +591,7 @@ func buildArgs(req Request, cfg Config) []string {
 		args = append(args, "-c:a", "aac", "-b:a", "192k")
 	}
 
-	if req.BurnSubtitleN >= 0 && req.Mode != ModeRemux &&
-		(cfg.HWAccel != "vaapi" && cfg.HWAccel != "qsv") {
+	if req.BurnSubtitleN >= 0 && req.Mode != ModeRemux {
 		vf := fmt.Sprintf("subtitles='%s':si=%d", escapeFilterPath(req.Path), req.BurnSubtitleN)
 		if idx := indexOfArg(args, "-vf"); idx >= 0 {
 			args[idx+1] = args[idx+1] + "," + vf
