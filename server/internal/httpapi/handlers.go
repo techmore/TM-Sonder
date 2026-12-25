@@ -234,13 +234,8 @@ func (s *Server) libraryPayloadForUser(username string, acceptsGzip bool) ([]byt
 				items[index].ProgressSeconds = record.Seconds
 			}
 		}
-		progress := make([]api.ProgressRecord, 0, len(progressByID))
-		for _, record := range progressByID {
-			progress = append(progress, record)
-		}
-		sort.Slice(progress, func(i, j int) bool { return progress[i].ItemID < progress[j].ItemID })
 		resp := api.LibraryResponse{
-			Items: items, Progress: progress, MediaDirectories: s.store.Directories(),
+			Items: items, Progress: sortedProgress(progressByID), MediaDirectories: s.store.Directories(),
 			Activity: s.store.Activity(), ServerSettings: ptrSettings(s.serverSettings()),
 			Theme: ptrTheme(themeFor(s.cfg().ThemePreset)),
 		}
@@ -803,6 +798,33 @@ func (s *Server) handleProgressUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.sessionForUser(fresh, username))
+}
+
+// handleProgressList implements GET /api/progress: the caller's saved positions
+// without the catalog. A returning browser tab needs only these, and unlike
+// /api/library they are never served from the copy kept during a scan.
+func (s *Server) handleProgressList(w http.ResponseWriter, r *http.Request) {
+	username, scoped, err := s.ensureAccountActivityForRequest(r)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Account activity is unavailable")
+		return
+	}
+	records := s.store.Progress()
+	if scoped {
+		byID, _ := s.accountActivity.progressSnapshotWithGeneration(username)
+		records = sortedProgress(byID)
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"progress": records})
+}
+
+func sortedProgress(byID map[string]api.ProgressRecord) []api.ProgressRecord {
+	records := make([]api.ProgressRecord, 0, len(byID))
+	for _, record := range byID {
+		records = append(records, record)
+	}
+	sort.Slice(records, func(i, j int) bool { return records[i].ItemID < records[j].ItemID })
+	return records
 }
 
 // handleRefreshTracks re-probes one item and returns the fresh session.
