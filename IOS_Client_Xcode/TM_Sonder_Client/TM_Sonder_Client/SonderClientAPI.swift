@@ -701,7 +701,8 @@ final class SonderClientModel: ObservableObject {
         let sanitizedDuration = max(duration, 1)
         let sanitizedSeconds = min(max(seconds, 0), sanitizedDuration)
         let checkpoint = SonderQueuedProgressUpdate(itemID: item.id, seconds: sanitizedSeconds, duration: sanitizedDuration,
-            audioTrackID: audioTrackID, subtitleTrackID: subtitleTrackID, subtitlesEnabled: subtitlesEnabled, serverURL: serverBaseURL)
+            audioTrackID: audioTrackID, subtitleTrackID: subtitleTrackID, subtitlesEnabled: subtitlesEnabled,
+            updatedAt: SonderProgressQueue.checkpointDate(after: progressByItemID[item.id]?.updatedAt), serverURL: serverBaseURL)
         // Persist before awaiting the network, so background termination cannot
         // lose a checkpoint merely because a request has not yet failed.
         progressQueue.enqueue(checkpoint)
@@ -747,23 +748,19 @@ final class SonderClientModel: ObservableObject {
     func flushPendingProgress() async {
         guard !isFlushingProgress else { return }
         let server = serverBaseURL
-        let snapshot = progressQueue.pending(for: server)
-        guard !snapshot.isEmpty else { pendingProgressCount = 0; return }
+        guard !progressQueue.pending(for: server).isEmpty else { pendingProgressCount = 0; return }
         isFlushingProgress = true
         defer { isFlushingProgress = false; pendingProgressCount = progressQueue.pending(for: serverBaseURL).count }
-        for update in snapshot {
-            guard serverBaseURL == server else { break }
-            // Skip a snapshot superseded before its request starts.
-            guard progressQueue.pending(for: server).contains(update) else { continue }
-            do {
+        do {
+            try await progressQueue.replay(for: server, while: { serverBaseURL == server },
+                refusedAlone: { [400, 404].contains(($0 as? HTTPStatusError)?.statusCode) }) { update in
                 let response = try await postPlayback(itemID: update.itemID, seconds: update.seconds, duration: update.duration,
                     audioTrackID: update.audioTrackID, subtitleTrackID: update.subtitleTrackID, subtitlesEnabled: update.subtitlesEnabled, updatedAt: update.updatedAt)
-                progressQueue.acknowledge(update)
-                guard serverBaseURL == server else { break }
-                guard (progressByItemID[update.itemID]?.updatedAt ?? .distantPast) <= update.updatedAt else { continue }
+                guard serverBaseURL == server,
+                      (progressByItemID[update.itemID]?.updatedAt ?? .distantPast) <= update.updatedAt else { return }
                 if let item = items.first(where: { $0.id == update.itemID }) { applyPlaybackResponse(response, for: item) }
-            } catch { logEvent("Progress flush paused", detail: error.localizedDescription); break }
-        }
+            }
+        } catch { logEvent("Progress flush paused", detail: error.localizedDescription) }
     }
 
     func connect(to endpoint: SonderServerEndpoint) async {
@@ -993,7 +990,9 @@ final class SonderClientModel: ObservableObject {
         ))
 
         let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode else {
+        // 409 means the server already holds a newer position and answers with
+        // it, so the checkpoint is settled and the reply is used like any other.
+        guard let http = response as? HTTPURLResponse, 200..<300 ~= http.statusCode || http.statusCode == 409 else {
             throw HTTPStatusError(statusCode: (response as? HTTPURLResponse)?.statusCode ?? -1)
         }
         return try await decode(SonderPlaybackResponse.self, from: data)
@@ -1031,7 +1030,8 @@ final class SonderClientModel: ObservableObject {
 
     private func applyPlaybackResponse(_ response: SonderPlaybackResponse, for item: SonderMediaItem) {
         let resolvedDuration = response.duration > 0 ? response.duration : item.durationSeconds
-        progressByItemID[item.id] = SonderProgress(itemID: item.id, seconds: response.seconds, duration: resolvedDuration, updatedAt: Date())
+        progressByItemID[item.id] = SonderProgress(itemID: item.id, seconds: response.seconds, duration: resolvedDuration,
+            updatedAt: response.updatedAt ?? Date())
     }
 
     private func authorizedRequest(for url: URL, timeout: TimeInterval = 5) -> URLRequest {
