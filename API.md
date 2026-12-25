@@ -414,6 +414,7 @@ endpoint.
 | PATCH | `/api/playback/{itemID}` | Same behavior as POST. |
 | PUT | `/api/playback/{itemID}` | Same behavior as POST. |
 | POST | `/api/playback/{itemID}/refresh-tracks` | Force the server to probe embedded audio/subtitle tracks and sidecar subtitle state, save results, and return the updated playback session. |
+| GET | `/api/progress` | Return the caller's saved positions as `{"progress": [...]}`, without the catalog. |
 | POST | `/api/progress/{itemID}` | Compatibility progress update route. Also accepts optional track selections. |
 | GET | `/stream/{itemID}` | Byte-range media stream for AVPlayer or browser playback. |
 | GET | `/subtitles/{itemID}/{index}` | Download a sidecar subtitle file returned in `subtitleTracks`. |

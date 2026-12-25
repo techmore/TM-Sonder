@@ -685,9 +685,9 @@
       if (!force && lastProgressRefreshMS && Date.now() - lastProgressRefreshMS < 5000) {
         return Promise.resolve(true);
       }
-      // The library response is served with an ETag and must-revalidate, so
-      // the browser's conditional request keeps this refresh cheap.
-      progressRefreshRequest = fetch(api("/api/library"))
+      // Ask for saved positions only. Every playback checkpoint changes the
+      // /api/library ETag, so refreshing from there downloaded the catalog.
+      progressRefreshRequest = fetch(api("/api/progress"))
         .then(response => {
           if (!response.ok) throw new Error(`Progress refresh failed (${response.status})`);
           return response.json();

@@ -328,6 +328,7 @@ func (s *Server) routes() {
 	m.HandleFunc("PATCH /api/playback/{id}", s.handlePlaybackUpdate)
 	m.HandleFunc("PUT /api/playback/{id}", s.handlePlaybackUpdate)
 	m.HandleFunc("POST /api/playback/{id}/refresh-tracks", s.handleRefreshTracks)
+	m.HandleFunc("GET /api/progress", s.handleProgressList)
 	m.HandleFunc("POST /api/progress/{id}", s.handleProgressUpdate)
 	m.HandleFunc("GET /stream/{id}", s.handleStream)
 	m.HandleFunc("GET /stream/{id}/hls/{session}/{asset}", s.handleHLSAsset)

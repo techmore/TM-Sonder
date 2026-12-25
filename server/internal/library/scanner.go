@@ -874,7 +874,9 @@ func (sc *Scanner) scanLibraryInto(lib config.Library, keep map[string]bool, pen
 			existing.SizeBytes == st.Size() && existing.ModTime.Equal(st.ModTime()) &&
 			existing.ParseVersion == ParserVersion &&
 			len(existing.SidecarPaths) == sc.sidecarCount(path)+len(CachedSidecarPaths(sc.subtitleDir, existing))
-		wantsFirstProbe := unchanged && sc.thumbFn != nil &&
+		// Ebooks are never probed, so they must not wait for a first probe:
+		// that rebuilt every coverless ebook on every scan.
+		wantsFirstProbe := unchanged && probeWorthy(format) && sc.thumbFn != nil &&
 			existing.PosterPath == "" && existing.TrackProbeUpdatedAt == nil
 		wantsOptimizationProbe := unchanged && existing.Kind == api.KindAudiobook && format == api.FormatM4B &&
 			((len(existing.ProbedAudioCodecs) > 0 && len(existing.ProbedAudioChannels) == 0) || !existing.ProbedCoverKnown)
