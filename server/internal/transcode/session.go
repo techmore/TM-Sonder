@@ -63,10 +63,12 @@ type Request struct {
 	// fragmented MP4. Remux mode still copies the video but re-encodes audio
 	// to AAC when the source codec (DTS, TrueHD, FLAC, ...) is not playable.
 	CopyAudio bool
+	// Viewer identifies who is watching, so a seek replaces only their stream.
+	Viewer string
 }
 
 func (r Request) key() string {
-	return fmt.Sprintf("%s|%s|%d|%d|%t", r.Path, r.Mode, r.BurnSubtitleN, r.AudioTrackN, r.CopyAudio)
+	return fmt.Sprintf("%s|%s|%s|%d|%d|%t", r.Viewer, r.Path, r.Mode, r.BurnSubtitleN, r.AudioTrackN, r.CopyAudio)
 }
 
 // mp4SafeAudio lists audio codecs that can be copied into fragmented MP4 and
@@ -254,7 +256,8 @@ func (m *Manager) sessionCount() int {
 
 // Attach starts a complete fragmented MP4 stream for each request. Joining a
 // running stdout stream loses initialization atoms and may begin inside mdat.
-func (m *Manager) Attach(ctx context.Context, item *library.Item, mode Mode, startSeconds float64, burnSub, audioTrack int) (io.ReadCloser, func(), error) {
+// A viewer who seeks replaces their own stream; other viewers keep theirs.
+func (m *Manager) Attach(ctx context.Context, viewer string, item *library.Item, mode Mode, startSeconds float64, burnSub, audioTrack int) (io.ReadCloser, func(), error) {
 	if mode == ModeAuto {
 		mode = m.pickMode(item)
 	}
@@ -264,7 +267,7 @@ func (m *Manager) Attach(ctx context.Context, item *library.Item, mode Mode, sta
 	req := Request{
 		Path: item.FilePath, Mode: mode, StartSeconds: startSeconds,
 		BurnSubtitleN: burnSub, AudioTrackN: audioTrack,
-		CopyAudio: audioCopyable(item, audioTrack),
+		CopyAudio: audioCopyable(item, audioTrack), Viewer: viewer,
 	}
 
 	m.mu.Lock()

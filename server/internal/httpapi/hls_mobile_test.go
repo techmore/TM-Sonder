@@ -96,15 +96,57 @@ exec sleep 60
 func TestLegacyHLSIdentityIsolatesAccountsAndTracks(t *testing.T) {
 	r := httptest.NewRequest("GET", "/stream/movie?token=first-secret", nil)
 	r.Header.Set("User-Agent", phoneSafariUA)
-	owner, generation := hlsPlaybackIdentity(r, "movie", 20, -1, 0)
+	owner, generation := playbackIdentity(r, "movie", 20, -1, 0)
 	r2 := httptest.NewRequest("GET", "/stream/movie?token=second-secret", nil)
 	r2.Header.Set("User-Agent", phoneSafariUA)
-	other, _ := hlsPlaybackIdentity(r2, "movie", 20, -1, 0)
+	other, _ := playbackIdentity(r2, "movie", 20, -1, 0)
 	if owner == other || strings.Contains(owner, "first-secret") {
 		t.Fatal("accounts share an encoder identity or retain credentials")
 	}
-	_, changed := hlsPlaybackIdentity(r, "movie", 20, -1, 1)
+	_, changed := playbackIdentity(r, "movie", 20, -1, 1)
 	if changed == generation {
 		t.Fatal("audio track change reused the old encoder")
+	}
+}
+
+// Two people watching the same movie must each keep their own stream, while a
+// seek from one of them still replaces only that person's encoder.
+func TestSecondViewerDoesNotStopTheFirstStream(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake encoder uses a shell")
+	}
+	encoder := filepath.Join(t.TempDir(), "ffmpeg")
+	if err := os.WriteFile(encoder, []byte("#!/bin/sh\nexec yes sonder\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t, nil)
+	f.s.tm = transcode.NewManager(transcode.Config{FFmpegPath: encoder, HWAccel: "none", MaxConcurrent: 2})
+	t.Cleanup(f.s.tm.StopAll)
+	f.addItem(t, "movie", "Shared movie")
+	watch := func(browser, start string) io.Reader {
+		t.Helper()
+		r, _ := http.NewRequest("GET", f.ts.URL+"/stream/movie?transcode=1&delivery=mp4&ss="+start, nil)
+		r.Header.Set("User-Agent", browser)
+		response, err := (&http.Client{Timeout: 10 * time.Second}).Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { response.Body.Close() })
+		return response.Body
+	}
+	// Far more than the pipes and sockets between encoder and client can hold,
+	// so a stopped encoder cannot satisfy it from buffered data.
+	const plenty = 64 << 20
+	first := watch("Living room", "0")
+	second := watch("Bedroom", "0")
+	if n, err := io.CopyN(io.Discard, first, plenty); err != nil {
+		t.Fatalf("first viewer was cut off after %d bytes: %v", n, err)
+	}
+	watch("Living room", "600")
+	if _, err := io.CopyN(io.Discard, first, plenty); err == nil {
+		t.Fatal("seek left the same viewer's old encoder running")
+	}
+	if n, err := io.CopyN(io.Discard, second, plenty); err != nil {
+		t.Fatalf("second viewer was cut off by the first one seeking after %d bytes: %v", n, err)
 	}
 }

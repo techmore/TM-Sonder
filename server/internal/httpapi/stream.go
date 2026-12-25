@@ -111,7 +111,8 @@ func (s *Server) streamTranscode(w http.ResponseWriter, r *http.Request, item *l
 		return
 	}
 	defer release()
-	reader, cleanup, err := s.tm.Attach(r.Context(), streamItem, mode, start, burnSub, audioTrack)
+	viewer, _ := playbackIdentity(r, item.ID, start, burnSub, audioTrack)
+	reader, cleanup, err := s.tm.Attach(r.Context(), viewer, streamItem, mode, start, burnSub, audioTrack)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Transcode failed to start")
 		return

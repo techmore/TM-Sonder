@@ -49,7 +49,7 @@ func TestAttachEncodeProducesFMP4(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	r, cleanup, err := m.Attach(ctx, item, ModeEncode, 0, -1, -1)
+	r, cleanup, err := m.Attach(ctx, "viewer", item, ModeEncode, 0, -1, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestClientDisconnectKillsFfmpegFast(t *testing.T) {
 	defer m.StopAll()
 
 	ctx := context.Background()
-	r, cleanup, err := m.Attach(ctx, item, ModeEncode, 0, -1, -1)
+	r, cleanup, err := m.Attach(ctx, "viewer", item, ModeEncode, 0, -1, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestSeekOutsideWindowRespawns(t *testing.T) {
 	defer m.StopAll()
 
 	ctx := context.Background()
-	_, c1, err := m.Attach(ctx, item, ModeEncode, 0, -1, -1)
+	_, c1, err := m.Attach(ctx, "viewer", item, ModeEncode, 0, -1, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestSeekOutsideWindowRespawns(t *testing.T) {
 	}
 
 	// Far seek -> old session replaced.
-	r2, c2, err := m.Attach(ctx, item, ModeEncode, 5.0, -1, -1)
+	r2, c2, err := m.Attach(ctx, "viewer", item, ModeEncode, 5.0, -1, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestSemaphoreBoundsConcurrency(t *testing.T) {
 	done := make(chan struct{}, 3)
 	run := func(it *library.Item) {
 		defer func() { done <- struct{}{} }()
-		r, cleanup, err := m.Attach(context.Background(), it, ModeEncode, 0, -1, -1)
+		r, cleanup, err := m.Attach(context.Background(), "viewer", it, ModeEncode, 0, -1, -1)
 		if err != nil {
 			t.Error(err)
 			return
@@ -295,7 +295,7 @@ func TestClosingAStreamFreesItsEncoder(t *testing.T) {
 	m := NewManager(Config{FFmpegPath: endlessEncoder(t), HWAccel: "none", MaxConcurrent: 1})
 	defer m.StopAll()
 
-	first, closeFirst, err := m.Attach(context.Background(), &library.Item{FilePath: "/media/first.mkv"}, ModeEncode, 0, -1, -1)
+	first, closeFirst, err := m.Attach(context.Background(), "viewer", &library.Item{FilePath: "/media/first.mkv"}, ModeEncode, 0, -1, -1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +306,7 @@ func TestClosingAStreamFreesItsEncoder(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, closeSecond, err := m.Attach(ctx, &library.Item{FilePath: "/media/second.mkv"}, ModeEncode, 0, -1, -1)
+	_, closeSecond, err := m.Attach(ctx, "viewer", &library.Item{FilePath: "/media/second.mkv"}, ModeEncode, 0, -1, -1)
 	if err != nil {
 		t.Fatalf("second movie got no encoder within 5s of the first being closed: %v", err)
 	}
