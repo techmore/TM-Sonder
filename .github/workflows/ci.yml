@@ -63,7 +63,9 @@ jobs:
 
   go-server:
     name: Go server (fmt + vet + test + cross-compile)
-    runs-on: macos-15
+    # Linux is the deploy target, and every step here is portable. Keeping it off
+    # macOS leaves those runners for the Swift jobs.
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
       run:
