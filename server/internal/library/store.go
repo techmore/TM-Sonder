@@ -295,21 +295,17 @@ func (s *Store) Get(id string) (*Item, bool) {
 	return it.clone(), true
 }
 
-// FindByStableKey returns the catalog item associated with a library-relative
-// media key. It is intentionally a linear lookup for now; the catalog is
-// loaded in memory and this path only runs when an absolute-path ID misses.
-func (s *Store) FindByStableKey(key string) (*Item, bool) {
-	if key == "" {
-		return nil, false
-	}
+// stableKeyIDs maps every stable key in the catalog to its item ID.
+func (s *Store) stableKeyIDs() map[string]string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for _, item := range s.items {
-		if item.StableKey == key {
-			return item.clone(), true
+	ids := make(map[string]string, len(s.items))
+	for id, item := range s.items {
+		if item.StableKey != "" {
+			ids[item.StableKey] = id
 		}
 	}
-	return nil, false
+	return ids
 }
 
 // Items returns wire-shaped copies sorted by title then ID.

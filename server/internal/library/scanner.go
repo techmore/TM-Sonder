@@ -265,8 +265,9 @@ func (sc *Scanner) ScanAll(libs []config.Library) (ScanResult, error) {
 	preserve := make(map[string]bool)
 	itemsBefore := sc.store.CountByLibrary()
 	var pending []probeJob
+	moved := &stableKeyIndex{store: sc.store}
 	for _, lib := range libs {
-		r, err := sc.scanLibraryInto(lib, keep, &pending)
+		r, err := sc.scanLibraryInto(lib, keep, &pending, moved)
 		if err != nil {
 			// A broken library (unreadable subtree, vanished mount) must
 			// not abort the whole pass: later libraries still scan and,
@@ -786,10 +787,42 @@ func metadataYear(value string) int {
 	return 0
 }
 
+// stableKeyIndex finds catalog items by stable key during one scan. The store
+// lookup it replaces is linear, and a first scan or a changed mount path needs
+// one for every file. The index is built on first use, so a scan that finds no
+// new paths never pays for it.
+type stableKeyIndex struct {
+	store *Store
+	ids   map[string]string
+}
+
+func (x *stableKeyIndex) find(key string) (*Item, bool) {
+	if x.ids == nil {
+		x.ids = x.store.stableKeyIDs()
+	}
+	id, ok := x.ids[key]
+	if !ok {
+		return nil, false
+	}
+	// The catalog may have changed since the index was built.
+	item, ok := x.store.Get(id)
+	if !ok || item.StableKey != key {
+		return nil, false
+	}
+	return item, true
+}
+
+// add records an item the scan just stored.
+func (x *stableKeyIndex) add(item *Item) {
+	if x.ids != nil && item.StableKey != "" {
+		x.ids[item.StableKey] = item.ID
+	}
+}
+
 // scanLibraryInto walks one library root. Items whose stable ID lands in keep
 // are marked retained; incremental skips use size+mtime comparisons against
 // existing catalog entries.
-func (sc *Scanner) scanLibraryInto(lib config.Library, keep map[string]bool, pending *[]probeJob) (ScanResult, error) {
+func (sc *Scanner) scanLibraryInto(lib config.Library, keep map[string]bool, pending *[]probeJob, moved *stableKeyIndex) (ScanResult, error) {
 	var res ScanResult
 	root := lib.Path
 	info, err := os.Stat(root)
@@ -856,7 +889,7 @@ func (sc *Scanner) scanLibraryInto(lib config.Library, keep map[string]bool, pen
 		// Preserve the old public item ID when the same library-relative file
 		// appears under a different absolute mount path.
 		if !found && stableKey != "" {
-			if portable, ok := sc.store.FindByStableKey(stableKey); ok {
+			if portable, ok := moved.find(stableKey); ok {
 				id, existing, found = portable.ID, portable, true
 			}
 		}
@@ -909,6 +942,7 @@ func (sc *Scanner) scanLibraryInto(lib config.Library, keep map[string]bool, pen
 		item.StableKey = stableKey
 		item.SourceRelativePath = relativePath
 		sc.store.Upsert(item)
+		moved.add(item)
 		// Skip ffprobe for formats it can't meaningfully report on (ebooks,
 		// text). Video/audio still probe for tracks + thumbnails.
 		if probeWorthy(format) {
