@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -230,10 +231,28 @@ func NewManager(cfg Config) *Manager {
 	}
 }
 
-// StopAll terminates every running ffmpeg (shutdown path).
+// stopWait bounds how long StopAll waits for encoders that were told to stop.
+const stopWait = 3 * time.Second
+
+// StopAll terminates every running ffmpeg (shutdown path). It waits for them:
+// cancelling only asks a goroutine to kill the process, so returning at once
+// lets the server exit first and leave an encoder running with its files.
 func (m *Manager) StopAll() {
-	m.hls.Range(func(_, value any) bool { value.(*HLSSession).cancel(); return true })
-	m.vod.Range(func(_, value any) bool { value.(*VODAsset).cancel(); return true })
+	var stopping []<-chan struct{}
+	m.hls.Range(func(_, value any) bool {
+		s := value.(*HLSSession)
+		s.cancel()
+		stopping = append(stopping, s.done)
+		return true
+	})
+	m.vod.Range(func(_, value any) bool {
+		a := value.(*VODAsset)
+		a.cancel()
+		if a.done != nil {
+			stopping = append(stopping, a.done)
+		}
+		return true
+	})
 	m.mu.Lock()
 	ss := make([]*Session, 0, len(m.sessions))
 	for _, s := range m.sessions {
@@ -243,6 +262,24 @@ func (m *Manager) StopAll() {
 	for _, s := range ss {
 		s.stop()
 	}
+	deadline := time.After(stopWait)
+	for _, done := range stopping {
+		select {
+		case <-done:
+		case <-deadline:
+			return
+		}
+	}
+	m.hls.Range(func(id, value any) bool {
+		s := value.(*HLSSession)
+		select {
+		case <-s.done:
+			m.hls.Delete(id)
+			os.RemoveAll(s.dir)
+		default: // started after the stop; its own reaper owns it
+		}
+		return true
+	})
 }
 
 // sessionCount reports live registered sessions (test/introspection aid).
