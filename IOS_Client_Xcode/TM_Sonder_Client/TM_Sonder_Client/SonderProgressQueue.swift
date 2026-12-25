@@ -85,6 +85,39 @@ final class SonderProgressQueue {
         persist()
     }
 
+    /// Sends this server's checkpoints oldest first. An entry is removed only
+    /// once `send` returns. One the server refuses by itself (for example, its
+    /// title is not in the library right now) stays queued and must not hold
+    /// back the positions behind it; anything else ends this pass.
+    func replay(
+        for server: URL,
+        while isCurrent: () -> Bool = { true },
+        refusedAlone: (Error) -> Bool,
+        send: (SonderQueuedProgressUpdate) async throws -> Void
+    ) async throws {
+        for update in pending(for: server) {
+            guard isCurrent() else { return }
+            // Skip a snapshot superseded before its request starts.
+            guard pending.contains(update) else { continue }
+            do {
+                try await send(update)
+                acknowledge(update)
+            } catch where refusedAlone(error) {
+                continue
+            }
+        }
+    }
+
+    /// The time for a new checkpoint that follows `previous`. Servers save a
+    /// checkpoint only if it is newer than the stored one, and dates travel in
+    /// whole seconds, so each checkpoint has to land on a later second. This
+    /// also holds when the server's clock runs ahead of this device's.
+    nonisolated static func checkpointDate(after previous: Date?, now: Date = Date()) -> Date {
+        guard let previous else { return now }
+        let next = previous.timeIntervalSince1970.rounded(.down) + 1
+        return max(now, Date(timeIntervalSince1970: next))
+    }
+
     func clear() {
         pending = []
         persist()
