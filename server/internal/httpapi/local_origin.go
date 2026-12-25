@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"net/http"
+	"strings"
 )
 
 // remoteClientHeader marks a request that the web listener forwarded for a
@@ -17,7 +18,26 @@ type localOriginKey struct{}
 // isLocalRequest reports whether the request comes from this machine: a
 // loopback peer, a loopback Host, and not forwarded for a remote client.
 func isLocalRequest(r *http.Request) bool {
-	return r.Header.Get(remoteClientHeader) == "" && isLoopback(peerHost(r)) && hostIsLoopback(r.Host)
+	return r.Header.Get(remoteClientHeader) == "" && isLoopback(peerHost(r)) && hostIsLoopback(r.Host) && !forwardedForRemote(r)
+}
+
+// forwardedForRemote reports whether a reverse proxy on this machine names a
+// client elsewhere. Some proxies rewrite Host to the upstream address, so Host
+// alone does not show it. Like the mark above, these headers only remove trust.
+func forwardedForRemote(r *http.Request) bool {
+	if r.Header.Get("Forwarded") != "" {
+		return true
+	}
+	for _, name := range []string{"X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP"} {
+		for _, value := range r.Header.Values(name) {
+			for _, client := range strings.Split(value, ",") {
+				if client = strings.TrimSpace(client); client != "" && !isLoopback(client) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // recordOrigin notes whether the original client is local, before the proxy
