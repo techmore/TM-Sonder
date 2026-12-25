@@ -291,26 +291,26 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/cache/status", s.handleCacheStatus)
 	m.HandleFunc("GET /api/network/interfaces", s.handleNetworkInterfaces)
 	m.HandleFunc("GET /api/network/status", s.handleNetworkStatus)
-	m.HandleFunc("POST /api/network/rebind", s.handleNetworkRebind)
-	m.HandleFunc("POST /api/network/exposure", s.handleNetworkExposure)
-	m.HandleFunc("PATCH /api/network/exposure", s.handleNetworkExposure)
-	m.HandleFunc("PUT /api/network/proxy", s.handleNetworkProxy)
-	m.HandleFunc("PATCH /api/network/proxy", s.handleNetworkProxy)
+	m.HandleFunc("POST /api/network/rebind", s.ownerOnly(s.handleNetworkRebind))
+	m.HandleFunc("POST /api/network/exposure", s.ownerOnly(s.handleNetworkExposure))
+	m.HandleFunc("PATCH /api/network/exposure", s.ownerOnly(s.handleNetworkExposure))
+	m.HandleFunc("PUT /api/network/proxy", s.ownerOnly(s.handleNetworkProxy))
+	m.HandleFunc("PATCH /api/network/proxy", s.ownerOnly(s.handleNetworkProxy))
 	m.HandleFunc("GET /api/library/health", s.handleLibraryHealth)
 	m.HandleFunc("GET /api/optimization/queue", s.handleOptimizationQueue)
 	m.HandleFunc("GET /api/optimization/audiobooks/jobs", s.handleAudiobookOptimizationJobs)
-	m.HandleFunc("POST /api/optimization/audiobooks/jobs", s.handleAudiobookOptimizationEnqueue)
-	m.HandleFunc("POST /api/optimization/audiobooks/queue/pause", s.handleAudiobookOptimizationPause)
-	m.HandleFunc("POST /api/optimization/audiobooks/queue/resume", s.handleAudiobookOptimizationResume)
-	m.HandleFunc("POST /api/optimization/audiobooks/jobs/{id}/retry", s.handleAudiobookOptimizationRetry)
-	m.HandleFunc("POST /api/optimization/audiobooks/jobs/{id}/prioritize", s.handleAudiobookOptimizationPrioritize)
-	m.HandleFunc("POST /api/optimization/audiobooks/jobs/{id}/review", s.handleAudiobookOptimizationReview)
-	m.HandleFunc("POST /api/optimization/audiobooks/jobs/{id}/promote", s.handleAudiobookOptimizationPromote)
+	m.HandleFunc("POST /api/optimization/audiobooks/jobs", s.ownerOnly(s.handleAudiobookOptimizationEnqueue))
+	m.HandleFunc("POST /api/optimization/audiobooks/queue/pause", s.ownerOnly(s.handleAudiobookOptimizationPause))
+	m.HandleFunc("POST /api/optimization/audiobooks/queue/resume", s.ownerOnly(s.handleAudiobookOptimizationResume))
+	m.HandleFunc("POST /api/optimization/audiobooks/jobs/{id}/retry", s.ownerOnly(s.handleAudiobookOptimizationRetry))
+	m.HandleFunc("POST /api/optimization/audiobooks/jobs/{id}/prioritize", s.ownerOnly(s.handleAudiobookOptimizationPrioritize))
+	m.HandleFunc("POST /api/optimization/audiobooks/jobs/{id}/review", s.ownerOnly(s.handleAudiobookOptimizationReview))
+	m.HandleFunc("POST /api/optimization/audiobooks/jobs/{id}/promote", s.ownerOnly(s.handleAudiobookOptimizationPromote))
 	m.HandleFunc("GET /api/optimization/audiobooks/jobs/{id}/stream", s.handleAudiobookOptimizationStream)
-	m.HandleFunc("DELETE /api/optimization/audiobooks/jobs/{id}", s.handleAudiobookOptimizationCancel)
+	m.HandleFunc("DELETE /api/optimization/audiobooks/jobs/{id}", s.ownerOnly(s.handleAudiobookOptimizationCancel))
 	m.HandleFunc("GET /api/library/storage", s.handleLibraryStorage)
 	m.HandleFunc("GET /api/data/export", s.handleDataExport)
-	m.HandleFunc("POST /api/data/import", s.handleDataImport)
+	m.HandleFunc("POST /api/data/import", s.ownerOnly(s.handleDataImport))
 	m.HandleFunc("GET /api/reading", s.handleReading)
 	m.HandleFunc("PATCH /api/reading/{id}", s.handleReadingBook)
 	m.HandleFunc("PUT /api/reading/{id}", s.handleReadingBook)
@@ -367,11 +367,11 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/settings/youtube", s.handleYouTube)
 	m.HandleFunc("POST /api/settings/youtube", s.handleYouTube)
 	m.HandleFunc("GET /api/settings", s.handleSettingsGet)
-	m.HandleFunc("GET /api/settings/browse", s.handleSettingsBrowse)
-	m.HandleFunc("PUT /api/settings", s.handleSettingsPut)
-	m.HandleFunc("PATCH /api/settings", s.handleSettingsPut)
+	m.HandleFunc("GET /api/settings/browse", s.ownerOnly(s.handleSettingsBrowse))
+	m.HandleFunc("PUT /api/settings", s.ownerOnly(s.handleSettingsPut))
+	m.HandleFunc("PATCH /api/settings", s.ownerOnly(s.handleSettingsPut))
 	m.HandleFunc("POST /api/settings/rescan", s.handleSettingsRescan)
-	m.HandleFunc("POST /api/settings/enrich", s.handleSettingsEnrich)
+	m.HandleFunc("POST /api/settings/enrich", s.ownerOnly(s.handleSettingsEnrich))
 	m.HandleFunc("GET /{$}", s.handleIndex)
 	m.HandleFunc("GET /shared.js", s.handleSharedJS)
 	m.HandleFunc("GET /library.css", s.handleLibraryCSS)
@@ -406,6 +406,7 @@ func (s *Server) WebHandler(privateAPIAddress string) http.Handler {
 		s.logger.Printf("web proxy to private API failed: %v", err)
 		writeError(w, http.StatusBadGateway, "Private API unavailable")
 	}
+	proxy.Transport = originTransport{base: http.DefaultTransport}
 	originalDirector := proxy.Director
 	proxy.Director = func(r *http.Request) {
 		originalHost := r.Host
@@ -413,12 +414,11 @@ func (s *Server) WebHandler(privateAPIAddress string) http.Handler {
 		if originalHost != "" {
 			r.Header.Set("X-Forwarded-Host", originalHost)
 		}
-		// The private listener deliberately sees a loopback peer and host. The
-		// outer withAuth call has already applied the real remote client's
-		// pairing/LAN policy before this proxy hop.
+		// The private listener sees a loopback peer and host. originTransport
+		// marks requests from other machines so they are not trusted as local.
 		r.Host = target.Host
 	}
-	return withSecurityHeaders(s.withAccessLog(s.withAuth(s.withRecovery(proxy))))
+	return withSecurityHeaders(s.withAccessLog(s.withAuth(s.withRecovery(recordOrigin(proxy)))))
 }
 
 // withIdentity adds a stable product identity to every response. The standard
@@ -627,7 +627,7 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 			return
 		}
 
-		localTrust := isLoopback(peerHost(r)) && hostIsLoopback(r.Host)
+		localTrust := isLocalRequest(r)
 		if localTrust {
 			next.ServeHTTP(w, r)
 			return

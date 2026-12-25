@@ -76,7 +76,7 @@ func withLocalPprof(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if !isLoopback(peerHost(r)) {
+		if !isLocalRequest(r) {
 			http.NotFound(w, r)
 			return
 		}

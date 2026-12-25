@@ -62,7 +62,7 @@ func (s *Server) setupAuthorized(r *http.Request) bool {
 	if !s.accountReady() || s.accounts.HasAccount() {
 		return false
 	}
-	if isLoopback(peerHost(r)) && hostIsLoopback(r.Host) {
+	if isLocalRequest(r) {
 		return true
 	}
 	return s.tokenMatches(r)
