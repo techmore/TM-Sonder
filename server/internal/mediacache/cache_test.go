@@ -79,9 +79,11 @@ func TestPriorityEvictsOlderMovieBeforeAudiobook(t *testing.T) {
 		return hit
 	})
 
-	_, _, movieHit := cache.Acquire(oldMovie)
+	// Hold the audiobook while checking the movie: a movie miss queues a copy
+	// that could otherwise evict the audiobook before it is checked.
 	_, release, bookHit := cache.Acquire(audiobook)
-	release()
+	defer release()
+	_, _, movieHit := cache.Acquire(oldMovie)
 	if movieHit || !bookHit {
 		t.Fatalf("eviction result: movieHit=%t audiobookHit=%t", movieHit, bookHit)
 	}
