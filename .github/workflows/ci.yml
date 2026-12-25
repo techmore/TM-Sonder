@@ -20,8 +20,47 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The macOS jobs wait on scarce runners, and GitHub cancels them when none
+  # turns up, which marks a sound server change as failed. Nothing they build or
+  # test lives in server/ or deploy/, so a change made only of those files skips
+  # them. Anything else, or any doubt about what changed, runs everything.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      apps: ${{ steps.diff.outputs.apps }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # A pull request is checked out as a merge commit; its first parent is
+          # the base branch.
+          fetch-depth: 2
+      - name: Look for changes outside the server
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          apps=true
+          base=
+          case "$EVENT" in
+            pull_request) base=$(git rev-parse --verify --quiet 'HEAD^1' || true) ;;
+            push) if git fetch --quiet --depth=1 origin "$BEFORE"; then base=$BEFORE; fi ;;
+          esac
+          # --no-renames lists both ends of a move, so moving a file out of an
+          # app still counts as a change to that app.
+          if [ -n "$base" ] && files=$(git diff --name-only --no-renames "$base" HEAD) && [ -n "$files" ]; then
+            echo "$files"
+            if ! grep -qvE '^(server|deploy)/' <<<"$files"; then apps=false; fi
+          fi
+          echo "Run the macOS jobs: $apps"
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
+
   sonder-api:
     name: SonderAPI package
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.apps != 'false' }}
     runs-on: macos-15
     timeout-minutes: 15
     steps:
@@ -33,6 +72,8 @@ jobs:
 
   mac-app:
     name: macOS Release build
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.apps != 'false' }}
     runs-on: xcode-27
     timeout-minutes: 20
     env:
@@ -119,6 +160,8 @@ jobs:
 
   native-client:
     name: Native client persistence and iOS build
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.apps != 'false' }}
     runs-on: xcode-27
     timeout-minutes: 20
     env:
