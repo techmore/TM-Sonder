@@ -276,6 +276,43 @@ func TestIdleSessionReapedAfterLastReaderDetaches(t *testing.T) {
 	}
 }
 
+// endlessEncoder is a stand-in for ffmpeg part-way through a long movie: it
+// keeps writing until it is killed. The rendered fixture above lasts six
+// seconds and encodes almost instantly, so it cannot show what happens to an
+// encoder that is still busy when its viewer leaves.
+func endlessEncoder(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "encoder")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexec yes sonder\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestClosingAStreamFreesItsEncoder covers leaving one movie and opening
+// another: the first encoder must give up its slot straight away.
+func TestClosingAStreamFreesItsEncoder(t *testing.T) {
+	m := NewManager(Config{FFmpegPath: endlessEncoder(t), HWAccel: "none", MaxConcurrent: 1})
+	defer m.StopAll()
+
+	first, closeFirst, err := m.Attach(context.Background(), &library.Item{FilePath: "/media/first.mkv"}, ModeEncode, 0, -1, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(first, make([]byte, 1024)); err != nil {
+		t.Fatal(err)
+	}
+	closeFirst()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, closeSecond, err := m.Attach(ctx, &library.Item{FilePath: "/media/second.mkv"}, ModeEncode, 0, -1, -1)
+	if err != nil {
+		t.Fatalf("second movie got no encoder within 5s of the first being closed: %v", err)
+	}
+	closeSecond()
+}
+
 // TestReattachCancelsIdleReap verifies warm-session reuse: attaching a new
 // reader before the TTL expires cancels the pending reap.
 func TestReattachCancelsIdleReap(t *testing.T) {
