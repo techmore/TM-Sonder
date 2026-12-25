@@ -30,10 +30,11 @@ const (
 )
 
 // SessionIdleTTL is how long a session with zero attached readers keeps
-// running before it is reaped. This preserves warm-session reuse for nearby
-// seeks while ensuring a disconnected client cannot leave an ffmpeg process
-// running to the end of the file. It is a var so tests can shorten it.
-var SessionIdleTTL = 30 * time.Second
+// running before it is reaped. Every Attach starts its own encoder, so nothing
+// can rejoin an abandoned one: waiting only burns CPU, reads the media mount
+// and holds one of the MaxConcurrent slots the next movie needs. It is a var
+// so tests can change it.
+var SessionIdleTTL time.Duration
 
 type Mode string
 
@@ -153,8 +154,7 @@ func (s *Session) stopIdle() {
 
 // maybeScheduleIdleLocked arms the idle reaper once the last reader detaches,
 // so a disconnected client cannot leave ffmpeg running to the end of the file.
-// A short grace period preserves warm-session reuse for nearby seeks. Caller
-// must hold s.mu.
+// Caller must hold s.mu.
 func (s *Session) maybeScheduleIdleLocked() {
 	select {
 	case <-s.done:
@@ -294,8 +294,7 @@ func (m *Manager) Attach(ctx context.Context, item *library.Item, mode Mode, sta
 
 // watchContext detaches the reader when the client context ends (disconnect or
 // handler return). Once the last reader is gone the session is reaped after
-// SessionIdleTTL, so no ffmpeg process outlives its clients by more than the
-// warm-reuse grace period.
+// SessionIdleTTL, so no ffmpeg process outlives its clients.
 func watchContext(ctx context.Context, s *Session, r *reader) {
 	select {
 	case <-ctx.Done():
@@ -377,7 +376,7 @@ func (s *Session) stop() {
 
 // spawn starts ffmpeg with stdout piped and a distributor goroutine. The
 // caller's context bounds the wait for a free concurrency slot; the process
-// itself is owned by the session so nearby seeks can reuse it.
+// itself is owned by the session.
 func (m *Manager) spawn(reqCtx context.Context, req Request) (*Session, error) {
 	select {
 	case m.sem <- struct{}{}: // bounded by MaxConcurrent
