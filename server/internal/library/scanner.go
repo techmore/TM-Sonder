@@ -64,16 +64,14 @@ type Scanner struct {
 	mu    sync.Mutex
 	state ScanState
 
-	// 1-entry memo of the last directory listing consulted by the unchanged
-	// check, fresh once per scan: ScanAll clears dirlistFresh, so each
-	// folder is ReadDir'd at most once per pass and the listing is reused
-	// across that folder's files (TV walks visit the same folder once per
-	// episode). Refreshing per scan means subtitles added between scans
-	// are still detected on unchanged media files.
-	dirlistMu      sync.Mutex
-	dirlistPath    string
-	dirlistEntries []os.DirEntry
-	dirlistFresh   bool
+	// The two most recently used directory listings (a file's own folder and
+	// that folder's parent), kept only while ScanAll walks the libraries.
+	// Artwork and subtitle lookups share them, so a folder is read about once
+	// per pass instead of several times per file. Dropping them after the walk
+	// means files added between scans are still noticed.
+	dirlistMu   sync.Mutex
+	dirlistOn   bool
+	dirlistings [2]*dirListing
 }
 
 // Prober supplies ffprobe-derived metadata for new or changed files.
@@ -247,10 +245,9 @@ func (sc *Scanner) ScanAll(libs []config.Library) (ScanResult, error) {
 	sc.state.Added, sc.state.Updated, sc.state.Removed, sc.state.Skipped = 0, 0, 0, 0
 	sc.mu.Unlock()
 
-	// Directory listings are memoized per folder for exactly one scan pass.
-	sc.dirlistMu.Lock()
-	sc.dirlistFresh = false
-	sc.dirlistMu.Unlock()
+	// Directory listings are memoized for exactly one walk.
+	sc.memoizeListings(true)
+	defer sc.memoizeListings(false)
 
 	defer func() {
 		now := time.Now().UTC()
@@ -301,6 +298,8 @@ func (sc *Scanner) ScanAll(libs []config.Library) (ScanResult, error) {
 			strconv.Itoa(removed)+" missing item(s) removed", "trash")
 	}
 
+	// Probing can take hours; do not hold the last listings through it.
+	sc.memoizeListings(false)
 	sc.probePending(sc.ctx, pending)
 
 	sc.mu.Lock()
@@ -890,7 +889,7 @@ func (sc *Scanner) scanLibraryInto(lib config.Library, keep map[string]bool, pen
 		newLocalArt := false
 		if unchanged && !wantsFirstProbe && existing.PosterPath == "" {
 			b := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-			if firstExisting(filepath.Dir(path), filepath.Dir(filepath.Dir(path)), artworkPosterNames, b) != "" {
+			if sc.firstExisting(filepath.Dir(path), filepath.Dir(filepath.Dir(path)), artworkPosterNames, b) != "" {
 				newLocalArt = true
 			}
 			// Orphaned thumbnail: the generated file survives while the item
@@ -1055,19 +1054,19 @@ func (sc *Scanner) buildItem(path, id string, st os.FileInfo, format api.MediaFo
 	}
 	item.SeriesNumber = parsed.SeriesNumber
 
-	item.SidecarPaths = append(findSidecars(path), CachedSidecarPaths(sc.subtitleDir, item)...)
+	item.SidecarPaths = append(sc.findSidecars(path), CachedSidecarPaths(sc.subtitleDir, item)...)
 	item.ParseVersion = ParserVersion
 
 	// Artwork discovery.
 	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	parent := filepath.Dir(filepath.Dir(path))
-	if p := firstExisting(filepath.Dir(path), parent, artworkPosterNames, base); p != "" {
+	if p := sc.firstExisting(filepath.Dir(path), parent, artworkPosterNames, base); p != "" {
 		item.PosterPath = p
 		u := "/artwork/poster/" + id
 		item.PosterURL = &u
 		item.PosterSource = "local"
 	}
-	if b := firstExisting(filepath.Dir(path), parent, artworkBackdropNames, base); b != "" {
+	if b := sc.firstExisting(filepath.Dir(path), parent, artworkBackdropNames, base); b != "" {
 		item.BackdropPath = b
 		u := "/artwork/backdrop/" + id
 		item.BackdropURL = &u
@@ -1188,17 +1187,70 @@ func MergedSubtitleTracks(item *Item) []api.PlaybackTrack {
 	return append(append([]api.PlaybackTrack(nil), item.EmbeddedSubtitleTracks...), SidecarTracks(item)...)
 }
 
-// findSidecars lists subtitle files adjacent to media whose base name has the
-// media's base name as a prefix (Swift SonderMediaParser.localAssets rule).
-func findSidecars(mediaPath string) []string {
-	folder := filepath.Dir(mediaPath)
-	base := strings.TrimSuffix(filepath.Base(mediaPath), filepath.Ext(mediaPath))
-	entries, err := os.ReadDir(folder)
+// dirListing is one directory's contents as seen during a scan.
+type dirListing struct {
+	path    string
+	entries []os.DirEntry
+	// files maps lowercased names of non-directories to their actual names.
+	// It is built on the first artwork lookup.
+	files map[string]string
+}
+
+func (l *dirListing) filesByLowerName() map[string]string {
+	if l.files == nil {
+		l.files = make(map[string]string, len(l.entries))
+		for _, e := range l.entries {
+			if !e.IsDir() {
+				l.files[strings.ToLower(e.Name())] = e.Name()
+			}
+		}
+	}
+	return l.files
+}
+
+// memoizeListings turns listing reuse on or off, dropping what is held.
+func (sc *Scanner) memoizeListings(on bool) {
+	sc.dirlistMu.Lock()
+	defer sc.dirlistMu.Unlock()
+	sc.dirlistOn = on
+	sc.dirlistings = [2]*dirListing{}
+}
+
+// listDir returns the contents of dir, or nil when it cannot be read. During a
+// scan the two most recently used listings are reused; failures never are.
+func (sc *Scanner) listDir(dir string) *dirListing {
+	sc.dirlistMu.Lock()
+	defer sc.dirlistMu.Unlock()
+	recent := &sc.dirlistings
+	if recent[0] != nil && recent[0].path == dir {
+		return recent[0]
+	}
+	if recent[1] != nil && recent[1].path == dir {
+		recent[0], recent[1] = recent[1], recent[0]
+		return recent[0]
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
+	l := &dirListing{path: dir, entries: entries}
+	if sc.dirlistOn {
+		recent[0], recent[1] = l, recent[0]
+	}
+	return l
+}
+
+// findSidecars lists subtitle files adjacent to media whose base name has the
+// media's base name as a prefix (Swift SonderMediaParser.localAssets rule).
+func (sc *Scanner) findSidecars(mediaPath string) []string {
+	folder := filepath.Dir(mediaPath)
+	base := strings.TrimSuffix(filepath.Base(mediaPath), filepath.Ext(mediaPath))
+	listing := sc.listDir(folder)
+	if listing == nil {
+		return nil
+	}
 	var out []string
-	for _, e := range entries {
+	for _, e := range listing.entries {
 		if isSubtitleSidecar(e, base) {
 			out = append(out, filepath.Join(folder, e.Name()))
 		}
@@ -1207,25 +1259,15 @@ func findSidecars(mediaPath string) []string {
 	return out
 }
 
-// sidecarCount mirrors len(findSidecars(path)) but reuses a memoized
-// directory listing, fresh once per scan (ScanAll clears dirlistFresh).
-// TV folders are hit once per episode, so the memo collapses n-1 redundant
-// ReadDir calls per folder while still noticing subtitles added between scans.
+// sidecarCount is len(findSidecars(path)) without building the paths.
 func (sc *Scanner) sidecarCount(mediaPath string) int {
-	folder := filepath.Dir(mediaPath)
-	sc.dirlistMu.Lock()
-	defer sc.dirlistMu.Unlock()
-	if sc.dirlistPath != folder || !sc.dirlistFresh {
-		entries, err := os.ReadDir(folder)
-		if err != nil {
-			sc.dirlistPath, sc.dirlistEntries, sc.dirlistFresh = "", nil, false
-			return 0
-		}
-		sc.dirlistPath, sc.dirlistEntries, sc.dirlistFresh = folder, entries, true
+	listing := sc.listDir(filepath.Dir(mediaPath))
+	if listing == nil {
+		return 0
 	}
 	base := strings.TrimSuffix(filepath.Base(mediaPath), filepath.Ext(mediaPath))
 	n := 0
-	for _, e := range sc.dirlistEntries {
+	for _, e := range listing.entries {
 		if isSubtitleSidecar(e, base) {
 			n++
 		}
@@ -1252,14 +1294,27 @@ func isSubtitleSidecar(e os.DirEntry, base string) bool {
 // Exact-case probes run first; if none hit, a case-insensitive listing
 // fallback catches Cover.jpg / Poster.PNG style names on case-sensitive
 // mounts (ext4 NFS shares) without hurting case-correct folders.
-func firstExisting(folder, parent string, names []string, base string) string {
+func (sc *Scanner) firstExisting(folder, parent string, names []string, base string) string {
 	candidates := append([]string{}, names...)
 	candidates = append(candidates,
 		base+".jpg", base+".png",
 		base+"-poster.jpg", base+"-poster.png",
 	)
 	for _, dir := range []string{folder, parent} {
+		var files map[string]string
+		listing := sc.listDir(dir)
+		if listing != nil {
+			files = listing.filesByLowerName()
+		}
 		for _, n := range candidates {
+			// Only stat names the listing holds in some casing. Non-ASCII names
+			// are always tried: a filesystem may match them under a different
+			// Unicode normalization than the one it lists.
+			if listing != nil && isASCII(n) {
+				if _, listed := files[strings.ToLower(n)]; !listed {
+					continue
+				}
+			}
 			p := filepath.Join(dir, n)
 			if st, err := os.Stat(p); err == nil && !st.IsDir() {
 				return p
@@ -1267,31 +1322,20 @@ func firstExisting(folder, parent string, names []string, base string) string {
 		}
 		// Exhaust the title's own folder (including case variants on NFS)
 		// before falling back to shared parent artwork.
-		if p := caseInsensitiveMatch(dir, candidates); p != "" {
-			return p
+		for _, n := range candidates {
+			if actual, ok := files[strings.ToLower(n)]; ok {
+				return filepath.Join(dir, actual)
+			}
 		}
 	}
 	return ""
 }
 
-// caseInsensitiveMatch returns the first candidate present in dir under any
-// letter casing. Empty when dir is unreadable or holds no candidate.
-func caseInsensitiveMatch(dir string, candidates []string) string {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return ""
-	}
-	lower := make(map[string]string, len(entries))
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		lower[strings.ToLower(e.Name())] = e.Name()
-	}
-	for _, n := range candidates {
-		if actual, ok := lower[strings.ToLower(n)]; ok {
-			return filepath.Join(dir, actual)
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] > unicode.MaxASCII {
+			return false
 		}
 	}
-	return ""
+	return true
 }

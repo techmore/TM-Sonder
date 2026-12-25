@@ -18,7 +18,7 @@ func TestOwnFolderCoverWinsOverParentExactCase(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got := firstExisting(folder, parent, artworkPosterNames, "Title")
+	got := NewScanner(New()).firstExisting(folder, parent, artworkPosterNames, "Title")
 	gotInfo, err := os.Stat(got)
 	if err != nil {
 		t.Fatal(err)
