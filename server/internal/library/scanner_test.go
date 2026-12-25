@@ -623,3 +623,77 @@ func TestShutdownCancelsInFlightScan(t *testing.T) {
 		t.Error("scanner still reports scanning after cancellation")
 	}
 }
+
+// ebookShelf writes two EPUBs that have no cover art and returns the library
+// plus a scanner with poster generation enabled, as in production.
+func ebookShelf(t *testing.T) (*Store, *Scanner, []config.Library, string) {
+	t.Helper()
+	root := t.TempDir()
+	for _, rel := range []string{"Frank Herbert/Dune/Dune.epub", "Jane Austen/Emma/Emma.epub"} {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("book"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := New()
+	sc := NewScanner(store)
+	sc.SetThumbnailGen(func(context.Context, string, string, float64) (string, error) { return "", nil })
+	return store, sc, []config.Library{{ID: "books", Name: "Books", Path: root, Kind: "ebook"}}, root
+}
+
+// Ebooks are never probed, so waiting for a first probe rebuilt every ebook
+// without a cover on every scan and dropped the genres added by enrichment.
+func TestRescanLeavesUnchangedEbooksAlone(t *testing.T) {
+	store, sc, libs, _ := ebookShelf(t)
+	if _, err := sc.ScanAll(libs); err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range store.InternalItems() {
+		store.Update(it.ID, func(cur *Item) bool {
+			cur.Genres = []string{"Classics"}
+			return true
+		})
+	}
+
+	res, err := sc.ScanAll(libs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated != 0 || res.Skipped != 2 {
+		t.Errorf("rescan of 2 unchanged ebooks: updated=%d skipped=%d, want 0 and 2", res.Updated, res.Skipped)
+	}
+	for _, it := range store.InternalItems() {
+		if len(it.Genres) != 1 {
+			t.Errorf("%s lost its genres on rescan: %v", it.Title, it.Genres)
+		}
+	}
+}
+
+// Skipping unchanged ebooks must not hide a cover added between scans, in the
+// book's own folder or its parent, whatever its letter case.
+func TestRescanStillFindsNewEbookCovers(t *testing.T) {
+	store, sc, libs, root := ebookShelf(t)
+	if _, err := sc.ScanAll(libs); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"Frank Herbert/Dune/Cover.JPG", "Jane Austen/folder.png"} {
+		if err := os.WriteFile(filepath.Join(root, rel), []byte("art"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := sc.ScanAll(libs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Updated != 2 {
+		t.Errorf("updated=%d, want both books to pick up their new cover", res.Updated)
+	}
+	for _, it := range store.InternalItems() {
+		if it.PosterPath == "" {
+			t.Errorf("%s did not pick up its new cover", it.Title)
+		}
+	}
+}
