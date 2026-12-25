@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+// hlsStartBurst is how much media, in seconds, the encoder reads at full speed
+// before it settles to real-time pacing. A player needs three two-second
+// segments to start, so pacing from the first frame costs it about six seconds.
+const hlsStartBurst = "10"
+
 // HLSSession serves atomic TS segments to native HLS players. Shared encoder
 // limits, input pacing, rolling segments and idle eviction bound resources.
 type HLSSession struct {
@@ -116,21 +121,28 @@ func (m *Manager) StartHLS(ctx context.Context, root, itemID, owner, generation 
 	}
 	input := indexOfArg(args, "-i")
 	paced := append([]string{}, args[:input]...)
-	paced = append(paced, "-readrate", "1")
+	paced = append(paced, "-readrate", "1", "-readrate_initial_burst", hlsStartBurst)
 	args = append(paced, args[input:]...)
 	args = append(args, "-maxrate", "4M", "-bufsize", "8M", "-ac", "2", "-f", "hls", "-hls_time", "2", "-hls_list_size", "90", "-hls_delete_threshold", "15", "-hls_flags", "delete_segments+independent_segments+temp_file", "-hls_segment_filename", filepath.Join(dir, "segment%06d.ts"), filepath.Join(dir, "index.m3u8"))
-	cmd := exec.CommandContext(runCtx, m.cfg.FFmpegPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
-	cmd.WaitDelay = KillGrace
-	cmd.Stderr = os.Stderr
+	cmd := hlsCommand(runCtx, m.cfg.FFmpegPath, args)
 	if err := cmd.Start(); err != nil {
 		cancel()
 		os.RemoveAll(dir)
 		return fail(err)
 	}
 	m.hls.Store(id, s)
-	go func() { cmd.Wait(); close(s.done); <-m.sem; release() }()
+	go func() {
+		if err := cmd.Wait(); err != nil && runCtx.Err() == nil && dirEmpty(dir) {
+			// Older ffmpeg builds reject the burst option before writing
+			// anything. Run them paced from the start, as before.
+			i := indexOfArg(args, "-readrate_initial_burst")
+			plain := append(append([]string{}, args[:i]...), args[i+2:]...)
+			_ = hlsCommand(runCtx, m.cfg.FFmpegPath, plain).Run()
+		}
+		close(s.done)
+		<-m.sem
+		release()
+	}()
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
@@ -148,6 +160,20 @@ func (m *Manager) StartHLS(ctx context.Context, root, itemID, owner, generation 
 		}
 	}()
 	return s, nil
+}
+
+func hlsCommand(ctx context.Context, ffmpeg string, args []string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = KillGrace
+	cmd.Stderr = os.Stderr
+	return cmd
+}
+
+func dirEmpty(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	return err == nil && len(entries) == 0
 }
 
 func (m *Manager) HLS(id, itemID string) (*HLSSession, bool) {

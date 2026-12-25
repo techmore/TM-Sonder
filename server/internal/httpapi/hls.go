@@ -29,7 +29,7 @@ func useNativeHLS(r *http.Request) bool {
 		!strings.Contains(ua, "Chromium/") && !strings.Contains(ua, "Edg/"))
 }
 
-func hlsPlaybackIdentity(r *http.Request, itemID string, start float64, sub, audio int) (string, string) {
+func playbackIdentity(r *http.Request, itemID string, start float64, sub, audio int) (string, string) {
 	q := r.URL.Query()
 	owner, generation := q.Get("playback"), q.Get("generation")
 	if len(owner) >= 20 && len(owner) <= 100 && generation != "" {
@@ -55,7 +55,7 @@ func hlsPlaybackIdentity(r *http.Request, itemID string, start float64, sub, aud
 func (s *Server) streamHLS(w http.ResponseWriter, r *http.Request, item *library.Item, start float64, sub, audio int, release func()) {
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	owner, generation := hlsPlaybackIdentity(r, item.ID, start, sub, audio)
+	owner, generation := playbackIdentity(r, item.ID, start, sub, audio)
 	session, err := s.tm.StartHLS(ctx, filepath.Join(s.cfg().DataDir, "hls-runtime"), item.ID, owner, generation, transcode.Request{Path: item.FilePath, StartSeconds: start, BurnSubtitleN: sub, AudioTrackN: audio}, release)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "Video encoder busy; retry playback")
