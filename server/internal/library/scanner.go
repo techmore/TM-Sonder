@@ -835,7 +835,8 @@ func (sc *Scanner) scanLibraryInto(lib config.Library, keep map[string]bool, pen
 	// Resolve a symlinked library root to its target: WalkDir Lstats the
 	// root and would otherwise treat the link itself as a plain file and
 	// never descend into the library.
-	if resolved, rerr := filepath.EvalSymlinks(root); rerr == nil {
+	resolved, rerr := filepath.EvalSymlinks(root)
+	if rerr == nil {
 		root = resolved
 	}
 
@@ -875,7 +876,12 @@ func (sc *Scanner) scanLibraryInto(lib config.Library, keep map[string]bool, pen
 			return nil
 		}
 
-		canonical := CanonicalMediaPath(path)
+		// WalkDir never follows links, so nothing below a resolved root needs
+		// resolving again: that costs an lstat per path component per file.
+		canonical, aerr := filepath.Abs(path)
+		if rerr != nil || aerr != nil {
+			canonical = CanonicalMediaPath(path)
+		}
 		relativePath, _ := RelativeMediaPath(root, canonical)
 		stableKey := StableMediaKey(libID, relativePath)
 		id := StableID(canonical)
