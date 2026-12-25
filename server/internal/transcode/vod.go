@@ -36,6 +36,7 @@ type VODAsset struct {
 	state  VODStatus
 	dir    string
 	cancel context.CancelFunc
+	done   chan struct{} // closed when preparation ends; nil if loaded from disk
 }
 
 func (a *VODAsset) Snapshot() VODStatus { a.mu.Lock(); defer a.mu.Unlock(); return a.state }
@@ -133,7 +134,7 @@ func (m *Manager) PrepareVOD(root, id, version string, req Request, duration flo
 	}
 	dir := filepath.Join(root, key)
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Hour)
-	a := &VODAsset{dir: dir, cancel: cancel, state: VODStatus{Status: "preparing", Phase: "Queued", ItemID: id, CacheKey: key}}
+	a := &VODAsset{dir: dir, cancel: cancel, done: make(chan struct{}), state: VODStatus{Status: "preparing", Phase: "Queued", ItemID: id, CacheKey: key}}
 	m.vod.Store(root+"|"+key, a)
 	go m.encodeVOD(ctx, root, a, req, duration, reserve, release)
 	return a, nil
@@ -185,6 +186,7 @@ func (m *Manager) makeVODSpace(root string, reserve int64, keep string) error {
 }
 func (a *VODAsset) phase(text string) { a.mu.Lock(); a.state.Phase = text; a.mu.Unlock() }
 func (m *Manager) encodeVOD(ctx context.Context, root string, a *VODAsset, req Request, duration float64, reserve int64, release func()) {
+	defer close(a.done)
 	defer release()
 	defer a.cancel()
 	finish := func(err error) {
