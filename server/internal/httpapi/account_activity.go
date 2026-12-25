@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,7 +18,13 @@ import (
 // accountActivityStore keeps bookmarks and playback progress private to an
 // account. The catalog store remains shared, while this small sidecar is
 // migrated from the old shared activity for the original owner on first use.
+//
+// A published accountActivity is never modified: updates replace it with a
+// changed copy, so other accounts' entries can be shared between versions.
 type accountActivityStore struct {
+	// writeMu serializes updates and is held while the file is saved. mu only
+	// guards the maps, so reads never wait for the disk. Lock writeMu first.
+	writeMu    sync.Mutex
 	mu         sync.RWMutex
 	path       string
 	accounts   map[string]accountActivity
@@ -106,9 +113,9 @@ func (s *accountActivityStore) ensure(username, owner string, legacyProgress []a
 	if s == nil || username == "" {
 		return errors.New("account activity unavailable")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.accounts[username]; ok {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.has(username) {
 		return nil
 	}
 	activity := emptyAccountActivity()
@@ -120,13 +127,22 @@ func (s *accountActivityStore) ensure(username, owner string, legacyProgress []a
 		}
 		activity.Reading = cloneReadingState(legacyReading)
 	}
-	updated := cloneActivityAccounts(s.accounts)
+	return s.replaceLocked(username, activity)
+}
+
+// replaceLocked saves the file with username's activity replaced, then makes
+// it visible. The caller holds writeMu, so s.accounts cannot change meanwhile.
+func (s *accountActivityStore) replaceLocked(username string, activity accountActivity) error {
+	updated := make(map[string]accountActivity, len(s.accounts)+1)
+	maps.Copy(updated, s.accounts)
 	updated[username] = activity
 	if err := s.writeLocked(updated); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.accounts = updated
-	s.generation[username] = 1
+	s.generation[username]++
 	return nil
 }
 
@@ -164,14 +180,6 @@ func cloneStringPtr(value *string) *string {
 	return &copy
 }
 
-func cloneActivityAccounts(in map[string]accountActivity) map[string]accountActivity {
-	out := make(map[string]accountActivity, len(in)+1)
-	for username, activity := range in {
-		out[username] = cloneAccountActivity(activity)
-	}
-	return out
-}
-
 func cloneReadingState(in api.ReadingState) api.ReadingState {
 	out := api.ReadingState{
 		Queue:   append([]string{}, in.Queue...),
@@ -207,7 +215,7 @@ func cloneAccountTimePtr(value *time.Time) *time.Time {
 }
 
 func (s *accountActivityStore) writeLocked(accounts map[string]accountActivity) error {
-	data, err := json.MarshalIndent(accountActivityFile{Version: 1, Accounts: accounts}, "", "  ")
+	data, err := json.Marshal(accountActivityFile{Version: 1, Accounts: accounts})
 	if err != nil {
 		return err
 	}
@@ -319,10 +327,10 @@ func (s *accountActivityStore) setProgressIfCurrent(username string, record api.
 	err := s.update(username, func(activity *accountActivity) error {
 		if previous, ok := activity.Progress[record.ItemID]; ok {
 			if base != nil && previous.UpdatedAt.After(*base) {
-				return nil
+				return errActivityUnchanged
 			}
 			if !record.UpdatedAt.After(previous.UpdatedAt) {
-				return nil
+				return errActivityUnchanged
 			}
 		}
 		activity.Progress[record.ItemID] = record
@@ -332,28 +340,27 @@ func (s *accountActivityStore) setProgressIfCurrent(username string, record api.
 	return changed, err
 }
 
+// errActivityUnchanged ends an update that has nothing to save.
+var errActivityUnchanged = errors.New("account activity unchanged")
+
 func (s *accountActivityStore) update(username string, mutate func(*accountActivity) error) error {
 	if s == nil || username == "" {
 		return errors.New("account activity unavailable")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, ok := s.accounts[username]
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	current, ok := s.accounts[username]
 	if !ok {
 		return errors.New("account activity not initialized")
 	}
-	updated := cloneActivityAccounts(s.accounts)
-	activity := updated[username]
+	activity := cloneAccountActivity(current)
 	if err := mutate(&activity); err != nil {
+		if errors.Is(err, errActivityUnchanged) {
+			return nil
+		}
 		return err
 	}
-	updated[username] = activity
-	if err := s.writeLocked(updated); err != nil {
-		return err
-	}
-	s.accounts = updated
-	s.generation[username]++
-	return nil
+	return s.replaceLocked(username, activity)
 }
 
 func (s *accountActivityStore) setBookReadingFlags(username, itemID string, queued, liked *bool, now time.Time) (api.BookReadingRecord, error) {
