@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -196,7 +197,7 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "Account activity is unavailable")
 			return
 		}
-		body, gzipped, etag = s.libraryPayloadForUser(username, wantGzip)
+		body, gzipped, etag = s.libraryPayloadForUser(username, wantGzip, r.Header.Get("If-None-Match"))
 	} else {
 		body, gzipped, etag = s.libraryPayload(wantGzip)
 	}
@@ -216,7 +217,11 @@ func (s *Server) handleLibrary(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-func (s *Server) libraryPayloadForUser(username string, acceptsGzip bool) ([]byte, bool, string) {
+// libraryPayloadForUser returns one account's library body, as libraryPayload
+// does for shared access. When the body would have to be rebuilt but
+// ifNoneMatch shows the client already holds it, the body is nil and only the
+// matching ETag is returned.
+func (s *Server) libraryPayloadForUser(username string, acceptsGzip bool, ifNoneMatch string) ([]byte, bool, string) {
 	progressByID, activityGen := s.accountActivity.progressSnapshotWithGeneration(username)
 	storeGen := s.store.Generation()
 	s.libMu.Lock()
@@ -227,7 +232,18 @@ func (s *Server) libraryPayloadForUser(username string, acceptsGzip bool) ([]byt
 	cache := s.libUsers[username]
 	scanning := s.scanner != nil && s.scanner.State().Scanning
 	if cache.json == nil || (!scanning && (cache.storeGeneration != storeGen || cache.activityGeneration != activityGen)) {
-		items := s.wireItems()
+		userHash := sha256.Sum256([]byte(username))
+		etag := `"` + hex.EncodeToString(userHash[:8]) + `-` + strconv.FormatInt(storeGen, 16) + `-` + strconv.FormatUint(activityGen, 16) + `"`
+		if etagMatches(ifNoneMatch, etag) {
+			return nil, false, etag
+		}
+		// An account's own progress is not part of the store generation, so the
+		// grouped catalog outlives its saves. Copy it: the values are adjusted
+		// per account below.
+		if s.libGrouped == nil || s.libGroupedGen != storeGen {
+			s.libGrouped, s.libGroupedGen = s.store.GroupedItems(s.cfg().Libraries), storeGen
+		}
+		items := s.withCuratedPosters(slices.Clone(s.libGrouped))
 		for index := range items {
 			items[index].ProgressSeconds = 0
 			if record, ok := progressByID[items[index].ID]; ok {
@@ -244,11 +260,10 @@ func (s *Server) libraryPayloadForUser(username string, acceptsGzip bool) ([]byt
 		enc.SetEscapeHTML(false)
 		_ = enc.Encode(resp)
 		body := buf.Bytes()
-		userHash := sha256.Sum256([]byte(username))
 		cache = userLibraryCache{
 			storeGeneration: storeGen, activityGeneration: activityGen,
 			json: body, jsonGzip: gzipBytes(body),
-			etag:     `"` + hex.EncodeToString(userHash[:8]) + `-` + strconv.FormatInt(storeGen, 16) + `-` + strconv.FormatUint(activityGen, 16) + `"`,
+			etag:     etag,
 			lastUsed: time.Now(),
 		}
 	}
@@ -341,7 +356,11 @@ func ptrTheme(v api.ThemeSnapshot) *api.ThemeSnapshot      { return &v }
 // wireItems returns client-safe catalog copies; filesystem paths are
 // excluded by the DTO's json:"-" tags.
 func (s *Server) wireItems() []api.MediaItem {
-	items := s.store.GroupedItems(s.cfg().Libraries)
+	return s.withCuratedPosters(s.store.GroupedItems(s.cfg().Libraries))
+}
+
+// withCuratedPosters points items at their curated artwork, in place.
+func (s *Server) withCuratedPosters(items []api.MediaItem) []api.MediaItem {
 	posters := s.curatedPosters()
 	for index := range items {
 		key := items[index].ID

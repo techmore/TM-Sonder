@@ -98,6 +98,11 @@ type Server struct {
 	libETag     string
 	libUsers    map[string]userLibraryCache
 
+	// libGrouped is the grouped catalog the per-account bodies are built from,
+	// also guarded by libMu. Never mutate it.
+	libGrouped    []api.MediaItem
+	libGroupedGen int64
+
 	mux    *http.ServeMux
 	logger *log.Logger
 }
