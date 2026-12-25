@@ -3032,6 +3032,18 @@
       return terms.every(term => text.includes(term));
     }
 
+    // Normalizing every summary on each search made typing lag in large
+    // libraries, so each item keeps its searchable text until a field changes.
+    const itemSearchTexts = new WeakMap();
+    function itemSearchText(i) {
+      const fields = [i.title, i.subtitle, i.showTitle, i.summary, i.author, i.narrator, i.series];
+      const cached = itemSearchTexts.get(i);
+      if (cached && cached.fields.every((value, index) => value === fields[index])) return cached.text;
+      const text = fields.filter(Boolean).map(normalizedLibrarySearch).join(" ");
+      itemSearchTexts.set(i, { fields, text });
+      return text;
+    }
+
     function visibleItems() {
       const term = $("#q").value.trim().toLowerCase();
       const watchSel = $("#watched").value;
@@ -3050,8 +3062,11 @@
       }
       if (selectedFacetValues.size) list = list.filter(i => facetValues(i, activeFacet).some(v => selectedFacetValues.has(String(v).toLowerCase())));
       if (term) {
-        list = list.filter(i => matchesLibrarySearch(term,
-          [i.title, i.subtitle, i.showTitle, i.summary, i.author, i.narrator, i.series]));
+        const words = normalizedLibrarySearch(term).split(/\s+/).filter(Boolean);
+        list = list.filter(i => {
+          const text = itemSearchText(i);
+          return words.every(word => text.includes(word));
+        });
       }
       switch ($("#sort").value) {
         case "year":     list.sort((a,b)=>(b.year||0)-(a.year||0)||a.title.localeCompare(b.title)); break;

@@ -1631,3 +1631,19 @@ test('the desktop player bar offers the sleep timer', () => {
   assert.match(libraryCSS, /^\.np-tools #npSleep \{ display:inline-flex;/m);
   assert.match(libraryCSS, /^\.np-sleep-overlay \{ position:absolute;/m);
 });
+
+test('repeat searches reuse each item\'s searchable text and notice edited fields', () => {
+  const c = catalog([
+    movie('a', 1999, { title: 'Café Society', summary: 'A quiet letter' }),
+    movie('b', 2001, { title: 'The Second Winter', summary: 'Snow' }),
+  ]);
+  const search = q => { c.context.fields.q = q; return c('visibleItems().map(i => i.id)'); };
+  assert.deepEqual(search('cafe quiet'), ['a']);
+  c('var foldCalls = 0; { const fold = foldDiacritics; foldDiacritics = s => { foldCalls++; return fold(s); }; } 0');
+  assert.deepEqual(search('2nd'), ['b']);
+  // Only the query itself is normalized; before, every field of every item was.
+  assert.equal(c('foldCalls'), 1);
+  c('items[1].title = "Harbor"; 0');
+  assert.deepEqual(search('harbor'), ['b']);
+  assert.deepEqual(search('2nd'), []);
+});
